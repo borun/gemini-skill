@@ -17,7 +17,8 @@ Agent:  [gemini] neon-high → gemini-4-neon · effort high (accepted 2026-11-26
 ## Why this skill
 
 - **It doesn't go stale.** Model names come from Google's live model list for your key, so `neon` always means the newest stable Neon. You get a one-line notice when Google ships a new version. Effort levels are judged by the API itself, and what it accepts or rejects is remembered.
-- **It checks before it spends.** Every request is checked first: does the model exist for your key, is the effort level known to work, and what will the input cost? A cost guard ($0.50 by default) stops oversized requests until you agree.
+- **It checks before it spends.** Every request is checked first: does the model exist for your key, is the effort level known to work, and what will it cost? The estimate covers the input (counted exactly by the API for large inputs) and the likely thinking and answer. A cost guard ($0.50 by default) stops oversized requests until you agree, and a large input at high effort gets a warning that thinking may use up the output cap.
+- **Long requests don't get lost.** Large or high-effort requests run in the background: the interaction is created, then polled, so a dropped connection costs nothing. An answer cut off at the output cap can be resumed instead of paid for twice.
 - **It tells you the cost.** Every call ends with the token count and an estimated cost. Scheduled price changes apply automatically on their date.
 - **It keeps your key safe.** The key comes from an environment variable or your system keychain, and is never pasted into the chat or printed.
 - **It needs nothing extra.** It's one Python file using only the standard library, and runs on Python 3.9+ on macOS, Linux and Windows.
@@ -180,6 +181,8 @@ The same commands work without an agent. `gemini.py` stands for `python3 <skill 
 ```
 gemini.py ask "QUESTION" [-f FILE ...] [-m MODEL[-EFFORT]] [-t LEVEL] [-s SYSTEM] [-c ID] [--yes] [--raw]
 gemini.py image "PROMPT" [-o OUT] [-i IMAGE ...] [-m MODEL] [--aspect 16:9] [--size 2K] [--yes]
+gemini.py fetch ID
+gemini.py resume ID [--max-output N] [--yes]
 gemini.py check [MODEL[-EFFORT]] [--image] [--probe] [--refresh]
 gemini.py models [--all] [--refresh]
 gemini.py doctor
@@ -189,6 +192,9 @@ gemini.py catalog
 | Command | What it does |
 |---|---|
 | `ask` | Sends a question. Use `-f` for context files (`-f -` reads stdin, e.g. `git diff \| gemini.py ask "Review" -f -`; images are attached as images). Use `-c ID` to follow up in the same conversation; the ID is printed on stderr. |
+| `ask` options for long requests | `--max-output N` sets the output cap, thinking included (default 65,536; 32,768 for Carbon and Argon; up to about 1M in the background). `--background` / `--no-background` override the automatic choice (background from 8,000 input tokens or at high or xhigh effort). `--continue-incomplete` resumes an answer cut off at the cap once, within the cost guard. |
+| `fetch` | Gets an interaction's result by id, waiting while it still runs. Use it after a dropped connection or an interrupted wait, instead of sending the request again. |
+| `resume` | Continues an answer that was cut off at the output cap, with more room. It bills the input and what was generated so far again (mostly at the cached rate), plus the new output. |
 | `image` | Generates an image, or edits one with `-i` (up to 14 reference images). Images are saved as JPEG and existing files are never overwritten. |
 | `check` | Previews a request without sending a prompt. `--probe` confirms an effort level live; it costs a fraction of a cent, and a rejection is free. |
 | `models` | Lists each alias's current model, effort levels, price and role. `--all` lists every model ID your key can use. |
@@ -203,7 +209,7 @@ The answer goes to stdout. Status lines (`[gemini] …`) and errors go to stderr
 |---|---|---|---|
 | Default text model | `default_model` | `GEMINI_DEFAULT_MODEL` | `hydrogen` |
 | Default image model | `default_image_model` | `GEMINI_DEFAULT_IMAGE_MODEL` | `nb` |
-| Cost guard (USD of estimated input) | `max_input_cost` | `GEMINI_MAX_INPUT_COST` | `0.50` |
+| Cost guard (USD: estimated input plus likely thinking and answer) | `max_cost` (1.0: `max_input_cost`) | `GEMINI_MAX_COST` (1.0: `GEMINI_MAX_INPUT_COST`) | `0.50` |
 
 For example, with a billing-enabled key:
 
@@ -225,7 +231,7 @@ Pull requests that refresh `catalog.json` are welcome. Update `verified_on` and 
 
 ## Costs, privacy and terms
 
-- You pay Google for what you use, at the rates in your Google AI Studio account. Thinking tokens bill as output. Cost estimates here are approximate: cached tokens and long-context tiers aren't modelled.
+- You pay Google for what you use, at the rates in your Google AI Studio account. Thinking tokens bill as output and count toward the output cap. Cost estimates here are approximate: the thinking spend is a guess from the input size and effort, and cached tokens and long-context tiers aren't modelled. A resumed answer bills the input and earlier output again.
 - Everything you send goes to Google. SKILL.md tells the agent to send only what the question needs, and never `.env` files, keys or credentials. Review what your agent sends.
 - This skill uses the official Gemini API with an API key. It doesn't use or reuse an Antigravity or Gemini app subscription login. Google treats using those logins from third-party tools as a terms-of-service violation.
 - In Claude Code, each call asks for permission to run the script, because it sends data off your machine. You can add an allow rule in your settings if you prefer.
@@ -238,7 +244,10 @@ Pull requests that refresh `catalog.json` are welcome. Update `verified_on` and 
 | `API error 403` or `429` | The model may need a billing-enabled key (Neon, Carbon, Argon, images), or you hit a rate limit. Try `-m hydrogen`, or enable billing. |
 | `not a known alias or a model in Google's live list` | Run `models --all` to see what your key can use. |
 | `refresh the catalog` | Ask your agent to refresh it (the steps are in SKILL.md), or pull the latest version of this repo. |
-| The answer looks cut off | Carbon and Argon cap answers at about 32K tokens. Use Neon or Hydrogen for very long outputs. |
+| `incomplete: the model used its whole output budget thinking` | Thinking counts toward the output cap (65,536 tokens by default). The cost line shows what the call cost. Lower the effort (`-t medium`), split the input, or resume with `gemini.py resume ID` (more room, billed again). |
+| `the connection to the Gemini API was lost` | Large and high-effort requests run in the background, so this shouldn't lose an answer; if the script printed an interaction id, run `gemini.py fetch ID` instead of sending the request again. Otherwise retry with `--background`. |
+| `warning: ... may use all of it before any answer` | The input is large for the effort level. Split it, lower the effort, or allow more output with `--max-output`. |
+| The answer looks cut off | Carbon and Argon cap synchronous answers at 32,768 tokens and the others at 65,536. Raise it with `--max-output` (runs in the background) or use `resume`. |
 
 ## Development
 
