@@ -5,7 +5,7 @@
     "effort": "https://aistudio.google.com/docs/thinking",
     "models": "https://aistudio.google.com/docs/models"
   },
-  "units": "input/output: USD per 1M tokens on the paid tier; thinking tokens bill as output. per_image: approximate USD per 1K image. changes: scheduled price changes, applied automatically from their date.",
+  "units": "input/output: USD per 1M tokens on the paid tier; thinking tokens bill as output. per_image: approximate USD per 1K image. changes: scheduled price changes, applied automatically from their date. output_cap: most output tokens (thinking included) per synchronous call, when below 65,536.",
   "effort_levels": [
     "minimal",
     "low",
@@ -31,7 +31,8 @@
         "high"
       ],
       "default_effort": "medium",
-      "free_tier": false
+      "free_tier": false,
+      "output_cap": 32768
     },
     "gemini-4-neon": {
       "use_for": "Frontier-level and fast. Strong all-round second opinion; needs a billing-enabled key.",
@@ -63,7 +64,8 @@
         "high"
       ],
       "default_effort": "medium",
-      "free_tier": false
+      "free_tier": false,
+      "output_cap": 32768
     },
     "gemini-4-hydrogen": {
       "use_for": "Everyday coding and agentic questions at half Neon's price. The built-in default: works with free-tier keys.",

@@ -15,11 +15,14 @@ import http.server
 import json
 import os
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
+import urllib.parse
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -36,15 +39,28 @@ MODELS = [
 
 
 class FakeGemini(http.server.BaseHTTPRequestHandler):
-    """Answers like the Gemini API: GET /models and POST /interactions."""
+    """Answers like the Gemini API: GET /models, POST /models/{m}:countTokens, POST /interactions
+    (synchronous or background) and GET /interactions/{id}. Markers in the prompt trigger the cases
+    under test: MAKE_INCOMPLETE (output cap used up by thinking), RESET_CONNECTION (the connection
+    drops mid-read) and RESET_POLL (the first status check of a background run drops)."""
 
     models: list[str] = list(MODELS)
     models_down = False
+    count_tokens_down = False
     forced_status: int | None = None
-    requests: list[dict] = []
+    requests: list[dict] = []     # interaction POST bodies
+    counts: list[dict] = []       # countTokens bodies
+    gets: list[str] = []          # interaction ids polled
+    runs: dict = {}               # interaction id -> {"final": response, "polls_left": n, "reset_poll": bool}
 
     def log_message(self, *args):
         pass
+
+    def finish(self):
+        try:
+            super().finish()
+        except OSError:
+            pass  # the connection was reset on purpose
 
     def reply(self, code: int, payload: dict) -> None:
         data = json.dumps(payload).encode()
@@ -53,6 +69,19 @@ class FakeGemini(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+
+    def reset(self) -> None:
+        """Start an answer, then drop the connection with a TCP reset, as a proxy timing out would."""
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", "5000")
+        self.end_headers()
+        self.wfile.write(b'{"id": "int_lost", "steps": [')
+        self.wfile.flush()
+        self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                                   struct.pack("HH" if sys.platform == "win32" else "ii", 1, 0))
+        self.connection.close()
+        self.close_connection = True
 
     def authorised(self) -> bool:
         if self.headers.get("x-goog-api-key") == KEY:
@@ -63,6 +92,19 @@ class FakeGemini(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.authorised():
             return
+        if self.path.startswith("/interactions/"):
+            iid = urllib.parse.unquote(self.path.split("/")[2])
+            FakeGemini.gets.append(iid)
+            run = FakeGemini.runs.get(iid)
+            if run is None:
+                return self.reply(404, {"error": {"code": 404, "message": f"interaction {iid} not found"}})
+            if run.get("reset_poll"):
+                run["reset_poll"] = False
+                return self.reset()
+            if run["polls_left"] > 0:
+                run["polls_left"] -= 1
+                return self.reply(200, {"id": iid, "status": "in_progress", "model": run["final"]["model"]})
+            return self.reply(200, run["final"])
         if FakeGemini.models_down:
             return self.reply(500, {"error": {"code": 500, "message": "internal"}})
         self.reply(200, {"models": [
@@ -71,28 +113,58 @@ class FakeGemini(http.server.BaseHTTPRequestHandler):
             for m in FakeGemini.models
         ]})
 
-    def do_POST(self):
-        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        FakeGemini.requests.append(body)
-        if not self.authorised():
-            return
-        if FakeGemini.forced_status:
-            return self.reply(FakeGemini.forced_status, {"error": {"message": "quota exceeded"}})
+    def answer(self, body: dict) -> dict:
         model = body["model"]
-        level = (body.get("generation_config") or {}).get("thinking_level")
-        if model == "gemini-4-carbon" and level == "xhigh":
-            return self.reply(400, {"error": {"code": 400, "message":
-                              "Thinking level THINKING_LEVEL_XHIGH is not supported for this model."}})
+        gen = body.get("generation_config") or {}
+        level = gen.get("thinking_level")
+        if body.get("continuation_token"):
+            return {"id": "int_resumed", "model": model, "status": "completed",
+                    "usage": {"total_input_tokens": 225996, "total_output_tokens": 900, "total_thought_tokens": 4000},
+                    "steps": [{"type": "thought"}, {"type": "model_output", "content": [
+                        {"type": "text", "text": f"resumed answer with room for {gen.get('max_output_tokens')}"}]}]}
+        if "MAKE_INCOMPLETE" in json.dumps(body.get("input")):
+            return {"id": "int_incomplete", "model": model, "status": "incomplete", "continuation_token": "tok-1",
+                    "usage": {"total_input_tokens": 160460, "total_output_tokens": 0, "total_thought_tokens": 65536},
+                    "steps": [{"type": "thought"}]}
         if "image" in model or "banana" in model:
             content = [{"type": "image", "mime_type": "image/jpeg",
                         "data": base64.b64encode(b"\xff\xd8\xff\xe0" + b"\0" * 32).decode()}]
         else:
             content = [{"type": "text", "text": f"answer from {model} at {level or 'default'}"}]
-        self.reply(200, {
-            "id": "int_123", "model": model, "status": "completed",
-            "usage": {"total_input_tokens": 1000, "total_output_tokens": 200, "total_thought_tokens": 800},
-            "steps": [{"type": "thought"}, {"type": "model_output", "content": content}],
-        })
+        return {"id": "int_123", "model": model, "status": "completed",
+                "usage": {"total_input_tokens": 1000, "total_output_tokens": 200, "total_thought_tokens": 800},
+                "steps": [{"type": "thought"}, {"type": "model_output", "content": content}]}
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path.endswith(":countTokens"):
+            FakeGemini.counts.append(body)
+            if not self.authorised():
+                return
+            if FakeGemini.count_tokens_down:
+                return self.reply(404, {"error": {"code": 404, "message": "not found"}})
+            text = body["contents"][0]["parts"][0]["text"]
+            return self.reply(200, {"totalTokens": int(len(text) / 3.25)})
+        FakeGemini.requests.append(body)
+        if not self.authorised():
+            return
+        if FakeGemini.forced_status:
+            return self.reply(FakeGemini.forced_status, {"error": {"message": "quota exceeded"}})
+        level = (body.get("generation_config") or {}).get("thinking_level")
+        if body["model"] == "gemini-4-carbon" and level == "xhigh":
+            return self.reply(400, {"error": {"code": 400, "message":
+                              "Thinking level THINKING_LEVEL_XHIGH is not supported for this model."}})
+        prompt = json.dumps(body.get("input"))
+        if "RESET_CONNECTION" in prompt and not body.get("background"):
+            return self.reset()
+        final = self.answer(body)
+        if body.get("background"):
+            iid = f"bg_{len(FakeGemini.runs) + 1}"
+            final["id"] = iid
+            FakeGemini.runs[iid] = {"final": final, "polls_left": 1, "reset_poll": "RESET_POLL" in prompt}
+            return self.reply(200, {"id": iid, "status": "in_progress", "model": body["model"]})
+        FakeGemini.runs[final["id"]] = {"final": final, "polls_left": 0}
+        self.reply(200, final)
 
 
 class GeminiScriptTest(unittest.TestCase):
@@ -110,7 +182,11 @@ class GeminiScriptTest(unittest.TestCase):
         FakeGemini.models = list(MODELS)
         FakeGemini.models_down = False
         FakeGemini.forced_status = None
+        FakeGemini.count_tokens_down = False
         FakeGemini.requests = []
+        FakeGemini.counts = []
+        FakeGemini.gets = []
+        FakeGemini.runs = {}
         self.tmp = Path(tempfile.mkdtemp())
         self.env = {
             k: v for k, v in os.environ.items()
@@ -120,6 +196,7 @@ class GeminiScriptTest(unittest.TestCase):
             "GEMINI_API_BASE": self.base,
             "GEMINI_API_KEY": KEY,
             "GEMINI_USE_KEYCHAIN": "0",
+            "GEMINI_POLL_SECONDS": "0.05",
             "XDG_CONFIG_HOME": str(self.tmp / "config"),
             "XDG_CACHE_HOME": str(self.tmp / "cache"),
         })
@@ -291,6 +368,120 @@ class GeminiScriptTest(unittest.TestCase):
         path.write_text(json.dumps(edited))
         self.assertIn("$9/$15", self.run_script("check", "neon").stdout)  # the newer user copy wins
 
+
+    # -- large requests: background runs, dropped connections, incomplete answers (1.1) ----------
+
+    def test_high_effort_runs_in_the_background_and_is_polled(self):
+        result = self.run_script("ask", "x", "-m", "neon-high")
+        self.assertOk(result)
+        self.assertIn("answer from gemini-4-neon at high", result.stdout)
+        self.assertTrue(FakeGemini.requests[0].get("background"))
+        self.assertEqual(FakeGemini.requests[0]["generation_config"]["max_output_tokens"], 65536)
+        self.assertGreaterEqual(len(FakeGemini.gets), 2)        # in_progress, then completed
+        self.assertIn("gemini.py fetch bg_1", result.stderr)    # how to get it if interrupted
+
+    def test_small_medium_request_stays_synchronous(self):
+        self.assertOk(self.run_script("ask", "x", "-m", "flash"))
+        self.assertNotIn("background", FakeGemini.requests[0])
+        self.assertEqual(FakeGemini.gets, [])
+
+    def test_dropped_connection_is_one_clear_error(self):
+        result = self.run_script("ask", "RESET_CONNECTION", "-m", "flash", "--no-background")
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn("Traceback", result.stderr)
+        errors = [line for line in result.stderr.splitlines() if line.startswith("gemini:")]
+        self.assertEqual(len(errors), 1, result.stderr)
+        self.assertIn("connection to the Gemini API was lost", errors[0])
+        self.assertIn("--background", result.stderr)
+
+    def test_background_run_survives_a_dropped_poll(self):
+        result = self.run_script("ask", "RESET_POLL", "-m", "neon-high")
+        self.assertOk(result)
+        self.assertIn("answer from gemini-4-neon", result.stdout)
+        self.assertIn("trying again (1/5)", result.stderr)
+
+    def test_fetch_gets_a_finished_run(self):
+        self.assertOk(self.run_script("ask", "x", "-m", "neon-high"))
+        fetched = self.run_script("fetch", "bg_1")
+        self.assertOk(fetched)
+        self.assertIn("answer from gemini-4-neon", fetched.stdout)
+        self.assertIn("cost ≈", fetched.stderr)
+        missing = self.run_script("fetch", "nope")
+        self.assertEqual(missing.returncode, 1)
+        self.assertIn("404", missing.stderr)
+        self.assertNotIn("gemini.py fetch nope", missing.stderr)  # no point suggesting it again
+
+    def test_incomplete_answer_shows_cost_id_and_cause(self):
+        result = self.run_script("ask", "MAKE_INCOMPLETE", "-m", "neon", "--yes")
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn("Traceback", result.stderr)
+        for expected in ("status=incomplete", "thought=65536", "cost ≈ $1.46", "interaction_id=bg_1",
+                         "used its whole output budget thinking (65,536 tokens", "gemini.py resume bg_1",
+                         "lower the effort"):
+            self.assertIn(expected, result.stderr)
+
+    def test_continue_incomplete_resumes_with_more_room(self):
+        result = self.run_script("ask", "MAKE_INCOMPLETE", "-m", "neon", "--continue-incomplete", "--yes")
+        self.assertOk(result)
+        self.assertIn("resumed answer with room for 131072", result.stdout)
+        hop = FakeGemini.requests[-1]
+        self.assertEqual(hop["continuation_token"], "tok-1")
+        self.assertEqual(hop["previous_interaction_id"], "bg_1")
+        self.assertTrue(hop["background"])
+        self.assertNotIn("input", hop)                          # the API keeps it; it is not re-sent
+
+    def test_resuming_is_cost_guarded(self):
+        result = self.run_script("ask", "MAKE_INCOMPLETE", "-m", "neon", "--continue-incomplete")
+        # The first call is small in the estimate, so it runs; the resume (225,996 tokens again) is stopped.
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("cost ≈ $1.46", result.stderr)              # what the first call cost is still shown
+        self.assertIn("not resumed", result.stderr)
+        self.assertIn("gemini.py resume bg_1 --yes", result.stderr)
+        self.assertFalse(any(r.get("continuation_token") for r in FakeGemini.requests))
+
+    def test_resume_command(self):
+        self.assertEqual(self.run_script("ask", "MAKE_INCOMPLETE", "-m", "neon", "--no-background").returncode, 1)
+        result = self.run_script("resume", "int_incomplete", "--yes")
+        self.assertOk(result)
+        self.assertIn("resumed answer", result.stdout)
+        self.assertEqual(self.run_script("resume", "int_123").returncode, 1)   # nothing to resume
+
+    def test_large_code_input_is_counted_and_warned_about(self):
+        line = "-    if (cfg[i] != prev) { return apply(cfg, i + 1); }  // retry; see #42\n"
+        (self.tmp / "big.diff").write_text(line * (500_000 // len(line)))
+        result = self.run_script("ask", "review", "-f", "big.diff", "-m", "neon-high")
+        self.assertEqual(result.returncode, 1)                  # over the cost guard
+        self.assertEqual(FakeGemini.requests, [])               # nothing was sent for an answer
+        counted = int(len(FakeGemini.counts[0]["contents"][0]["parts"][0]["text"]) / 3.25)
+        self.assertIn(f"~{counted:,} input tokens (counted)", result.stderr)
+        self.assertIn("may use all of it before any answer", result.stderr)   # shown before the guard stops
+        self.assertIn("--yes", result.stderr)
+
+    def test_code_estimate_without_the_count_endpoint(self):
+        FakeGemini.count_tokens_down = True
+        spec = importlib.util.spec_from_file_location("gemini_estimate", SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        line = "+        resp = api_request(\"POST\", f\"/interactions/{iid}\", body, timeout)  # 1.1\n"
+        code = line * 6000
+        real = len(code) / 3.245                                 # measured: 520,703 bytes -> 160,460 tokens
+        self.assertLess(abs(module.estimate_tokens(code) - real) / real, 0.10)
+        prose = "The quick brown fox jumps over the lazy dog, then rests in the shade. " * 3000
+        self.assertLess(abs(module.estimate_tokens(prose) - len(prose) / 4.0) / (len(prose) / 4.0), 0.10)
+
+    def test_max_output_above_the_sync_cap_needs_background(self):
+        result = self.run_script("ask", "x", "-m", "flash", "--max-output", "100000", "--no-background")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("needs background mode", result.stderr)
+        self.assertOk(self.run_script("ask", "x", "-m", "flash", "--max-output", "100000"))
+        self.assertTrue(FakeGemini.requests[-1]["background"])
+        self.assertEqual(FakeGemini.requests[-1]["generation_config"]["max_output_tokens"], 100000)
+
+    def test_old_cost_guard_setting_still_works(self):
+        (self.tmp / "big.txt").write_text("word " * 60_000)
+        blocked = self.run_script("ask", "x", "-f", "big.txt", "-m", "neon", env={"GEMINI_MAX_INPUT_COST": "0.01"})
+        self.assertEqual(blocked.returncode, 1)
+        self.assertIn("$0.01 guard", blocked.stderr)
 
 if __name__ == "__main__":
     unittest.main()

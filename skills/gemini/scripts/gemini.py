@@ -2,6 +2,9 @@
 """Self-maintaining command-line client for the Gemini API (Interactions API).
 
   gemini.py ask    "question" [-f FILE ...] [-m MODEL[-EFFORT]] [-s SYSTEM] [-t LEVEL] [-c ID] [--yes]
+                   [--max-output N] [--background | --no-background] [--continue-incomplete]
+  gemini.py fetch  INTERACTION_ID        (the result of a run whose connection dropped)
+  gemini.py resume INTERACTION_ID [--max-output N] [--yes]   (an answer cut off at the output cap)
   gemini.py image  "prompt"   [-o OUT] [-i IMAGE ...] [-m MODEL] [--aspect R] [--size S] [--yes]
   gemini.py check  [MODEL[-EFFORT]] [--image] [--probe] [--refresh]
   gemini.py models [--all] [--refresh]
@@ -18,9 +21,10 @@ whichever was checked more recently.
 API key lookup order: $GEMINI_API_KEY, $GOOGLE_API_KEY, then the system keychain
 (macOS Keychain or Linux Secret Service) item with service name "gemini-api-key".
 
-Settings: ~/.config/gemini-skill/config.json, e.g. {"default_model": "neon-high"},
+Settings: ~/.config/gemini-skill/config.json, e.g. {"default_model": "neon-high", "max_cost": 1},
 or the environment variables GEMINI_DEFAULT_MODEL, GEMINI_DEFAULT_IMAGE_MODEL
-and GEMINI_MAX_INPUT_COST, which take precedence.
+and GEMINI_MAX_COST, which take precedence. (max_input_cost / GEMINI_MAX_INPUT_COST,
+from 1.0, are still read.)
 """
 
 from __future__ import annotations
@@ -29,6 +33,7 @@ import argparse
 import base64
 import datetime as dt
 import difflib
+import http.client
 import json
 import mimetypes
 import os
@@ -41,7 +46,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 API_BASE = os.environ.get(
     "GEMINI_API_BASE", "https://generativelanguage.googleapis.com/v1beta"
@@ -58,6 +63,21 @@ STATE_PATH = Path(os.environ.get("GEMINI_STATE") or CACHE_DIR / "state.json")
 MODEL_LIST_TTL = 24 * 3600
 PRICE_STALE_DAYS = 30
 MAX_INPUT_TOKENS_UNPRICED = 150_000
+SYNC_OUTPUT_CAP = 65_536        # default max_output_tokens, thinking included (catalog output_cap may be lower)
+LONG_DECODE_CAP = 1_048_576     # the most max_output_tokens may be, minus the input, in background mode
+COUNT_TOKENS_ABOVE = 20_000     # estimates above this are replaced by the API's exact count
+BACKGROUND_INPUT_TOKENS = 8_000  # from this size, or at high/xhigh effort, requests run in the background
+LARGE_INPUT_WARN = 100_000
+POLL_FIRST = float(os.environ.get("GEMINI_POLL_SECONDS", "2"))
+POLL_MAX = 10.0
+TRANSIENT_RETRIES = 5
+RUNNING = ("in_progress", "queued")
+# What a request tends to spend on thinking plus the answer, by effort: (fixed part, share of the input).
+# Calibrated on real runs: ~160k input tokens at high used the whole 65,536-token cap; tiny prompts at
+# high used tens to hundreds of tokens.
+OUTPUT_GUESS = {
+    "minimal": (100, 0.0), "low": (300, 0.02), "medium": (800, 0.1), "high": (1_500, 0.4), "xhigh": (3_000, 0.6),
+}
 MAX_TEXT_FILE_BYTES = 2_000_000
 BASE_EFFORT_LEVELS = ["minimal", "low", "medium", "high", "xhigh"]
 
@@ -82,10 +102,22 @@ def _setting(env: str, key: str, default):
 
 DEFAULT_TEXT_MODEL = str(_setting("GEMINI_DEFAULT_MODEL", "default_model", "hydrogen"))
 DEFAULT_IMAGE_MODEL = str(_setting("GEMINI_DEFAULT_IMAGE_MODEL", "default_image_model", "nb"))
-try:
-    MAX_INPUT_COST = float(_setting("GEMINI_MAX_INPUT_COST", "max_input_cost", 0.50))
-except ValueError:
-    MAX_INPUT_COST = 0.50
+
+
+def _max_cost() -> float:
+    """The cost guard, in USD per request. max_input_cost / GEMINI_MAX_INPUT_COST are the 1.0 names."""
+    for env, key in (("GEMINI_MAX_COST", "max_cost"), ("GEMINI_MAX_INPUT_COST", "max_input_cost")):
+        value = os.environ.get(env) or CONFIG.get(key)
+        if value in (None, ""):
+            continue
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            print(f"[gemini] ignoring {env} / {key}={value!r}: not a number", file=sys.stderr)
+    return 0.50
+
+
+MAX_COST = _max_cost()
 
 _V = r"(\d+(?:\.\d+)*)"
 # Alias -> pattern over live model IDs. Only exact matches count, so previews,
@@ -229,13 +261,18 @@ class Store:
 # ---------------------------------------------------------------- API access
 
 class ApiError(Exception):
-    def __init__(self, status: int | None, message: str) -> None:
+    def __init__(self, status: int | None, message: str, transient: bool = False) -> None:
         super().__init__(message)
         self.status = status
         self.message = message
+        self.transient = transient       # the connection failed; trying again may work
+        self.interaction_id: str | None = None
 
     def __str__(self) -> str:
         text = f"API error {self.status}: {self.message}" if self.status else self.message
+        if self.interaction_id:
+            text += (f"\n  The interaction ({self.interaction_id}) carries on at Google: get its result with "
+                     f"`gemini.py fetch {self.interaction_id}` instead of sending the request again.")
         if self.status in (403, 429):
             text += (
                 "\n  Hint: some models (Neon, Carbon, Argon and the image models) need a billing-enabled key;"
@@ -303,9 +340,14 @@ def api_request(method: str, path: str, body: dict | None = None, timeout: float
             pass
         raise ApiError(err.code, detail[:3000]) from None
     except urllib.error.URLError as err:
-        raise ApiError(None, f"could not reach the Gemini API: {err.reason}") from None
+        raise ApiError(None, f"could not reach the Gemini API: {err.reason}", transient=True) from None
     except TimeoutError:
-        raise ApiError(None, f"no response within {timeout:.0f}s (raise --timeout)") from None
+        raise ApiError(None, f"no response within {timeout:.0f}s", transient=True) from None
+    except (OSError, http.client.HTTPException) as err:
+        # ConnectionResetError, IncompleteRead, RemoteDisconnected, SSL errors: the connection dropped,
+        # often while reading a long answer.
+        reason = f"{type(err).__name__}: {err}" if str(err) else type(err).__name__
+        raise ApiError(None, f"the connection to the Gemini API was lost ({reason})", transient=True) from None
     try:
         return json.loads(payload)
     except ValueError:
@@ -514,22 +556,210 @@ def usage_text(usage: dict | None) -> str:
     return "tokens " + " ".join(counts) if counts else ""
 
 
-def cost_guard(tokens: int, price: dict | None, model_id: str, approved: bool) -> str:
-    """Stops before an expensive request. Returns a short estimate for the preflight line."""
-    if price and "input" in price:
-        estimate = tokens * price["input"] / 1_000_000
-        if estimate > MAX_INPUT_COST and not approved:
-            die(
-                f"estimated input cost {money(estimate)} (~{tokens:,} tokens on {model_id}) is over the "
-                f"${MAX_INPUT_COST:.2f} guard. Confirm with the user, then rerun with --yes."
-            )
-        return f"~{tokens:,} input tokens ≈ {money(estimate)}"
-    if tokens > MAX_INPUT_TOKENS_UNPRICED and not approved:
-        die(f"~{tokens:,} input tokens on {model_id}, whose price is unknown. Confirm with the user, then rerun with --yes.")
-    return f"~{tokens:,} input tokens"
+def estimate_tokens(text: str) -> int:
+    """Characters per token, measured with countTokens: about 3.3 for code and diffs, 3.8 for prose."""
+    if not text:
+        return 0
+    symbols = sum(1 for c in text if not c.isalnum() and not c.isspace())
+    return int(len(text) / (3.3 if symbols / len(text) >= 0.15 else 3.8)) + 1
 
 
-# ---------------------------------------------------------------- content helpers
+def count_tokens(model_id: str, text: str) -> int | None:
+    """The input's exact token count from the API, or None if it can't say."""
+    try:
+        data = api_request("POST", f"/models/{urllib.parse.quote(model_id)}:countTokens",
+                           {"contents": [{"parts": [{"text": text}]}]}, timeout=60)
+    except ApiError:
+        return None
+    n = data.get("totalTokens", data.get("total_tokens"))
+    return n if isinstance(n, int) and n > 0 else None
+
+
+def effective_level(store: Store, model_id: str, level: str | None) -> str:
+    return (level or store.model_entry(model_id).get("default_effort") or "medium").lower()
+
+
+def output_cap(store: Store, model_id: str, requested: int | None) -> int:
+    return requested or int(store.model_entry(model_id).get("output_cap") or SYNC_OUTPUT_CAP)
+
+
+def expected_output(tokens_in: int, level: str, cap: int) -> int:
+    base, share = OUTPUT_GUESS.get(level, OUTPUT_GUESS["medium"])
+    return min(cap, int(base + share * tokens_in))
+
+
+def estimate_cost(tokens_in: int, tokens_out: int, cap: int, price: dict | None, model_id: str,
+                  what: str = "input tokens") -> tuple[str, str | None]:
+    """The estimate for the preflight line (input plus the likely thinking and answer), and why the cost
+    guard stops the request, if it does. The caller prints the estimate first, then applies the guard."""
+    if price and "input" in price and "output" in price:
+        cost_in = tokens_in * price["input"] / 1_000_000
+        cost_out = tokens_out * price["output"] / 1_000_000
+        cost_cap = cap * price["output"] / 1_000_000
+        text = (f"~{tokens_in:,} {what} ≈ {money(cost_in)} + thinking and answer ≈ {money(cost_out)} "
+                f"(at most {money(cost_cap)} at the {cap:,}-token output cap)")
+        if cost_in + cost_out > MAX_COST:
+            return text, (f"the estimated cost, {money(cost_in + cost_out)} on {model_id}, is over the "
+                          f"${MAX_COST:.2f} guard. Confirm with the user, then rerun with --yes.")
+        return text, None
+    if tokens_in > MAX_INPUT_TOKENS_UNPRICED:
+        return f"~{tokens_in:,} {what}", (f"~{tokens_in:,} {what} on {model_id}, whose price is unknown. "
+                                          f"Confirm with the user, then rerun with --yes.")
+    return f"~{tokens_in:,} {what}", None
+
+
+# ---------------------------------------------------------------- running and finishing an interaction
+
+def get_interaction(iid: str, timeout: float = 60) -> dict:
+    try:
+        return api_request("GET", f"/interactions/{urllib.parse.quote(iid)}", None, timeout)
+    except ApiError as err:
+        err.interaction_id = None if err.status == 404 else iid
+        raise
+
+
+def wait_for(resp: dict, timeout: float) -> dict:
+    """Poll a background interaction until it is done. A dropped connection here loses nothing: the
+    interaction runs on at Google, so the poll is simply retried."""
+    iid = resp.get("id")
+    if not iid or resp.get("status") not in RUNNING:
+        return resp
+    note(f"running in the background as {iid}; if this is interrupted, get the result with: gemini.py fetch {iid}")
+    deadline = time.monotonic() + timeout
+    delay, failures = POLL_FIRST, 0
+    try:
+        while True:
+            if time.monotonic() > deadline:
+                err = ApiError(None, f"still running after {timeout:.0f}s (raise --timeout to wait longer)")
+                err.interaction_id = iid
+                raise err
+            time.sleep(delay)
+            delay = min(POLL_MAX, delay * 1.5)
+            try:
+                resp = get_interaction(iid)
+                failures = 0
+            except ApiError as err:
+                if (err.transient or (err.status or 0) >= 500) and failures < TRANSIENT_RETRIES:
+                    failures += 1
+                    note(f"{err.message} while waiting; trying again ({failures}/{TRANSIENT_RETRIES})")
+                    continue
+                err.interaction_id = iid
+                raise
+            if resp.get("status") not in RUNNING:
+                return resp
+    except KeyboardInterrupt:
+        note(f"stopped waiting. The interaction keeps running at Google; get it with: gemini.py fetch {iid}")
+        sys.exit(130)
+
+
+def run_interaction(body: dict, timeout: float, background: bool) -> dict:
+    if not background:
+        try:
+            return api_request("POST", "/interactions", body, timeout)
+        except ApiError as err:
+            if err.transient:
+                err.message += (". Nothing came back, and the request may have been billed anyway; "
+                                "--background keeps a long request safe from dropped connections")
+            raise
+    created = api_request("POST", "/interactions", {**body, "background": True}, 120)
+    return wait_for(created, timeout)
+
+
+def report(resp: dict, price: dict | None) -> None:
+    """The usage and cost line, printed for every answer, partial answer or failure alike."""
+    usage = resp.get("usage")
+    cost = token_cost(usage, price)
+    tail = []
+    if resp.get("status") and resp.get("status") != "completed":
+        tail.append(f"status={resp['status']}")
+    tail += [usage_text(usage), f"cost ≈ {money(cost)}" if cost is not None else "cost unknown"]
+    if resp.get("id"):
+        tail.append(f"interaction_id={resp['id']}")
+    note(" · ".join(t for t in tail if t))
+
+
+def can_resume(resp: dict) -> bool:
+    return resp.get("status") in ("incomplete", "requires_continuation") and bool(resp.get("continuation_token")) \
+        and bool(resp.get("id"))
+
+
+def deliver(resp: dict, price: dict | None, cap: int, final: bool = True) -> bool:
+    """Print the answer and the cost line. Returns True when the answer is complete. With final=True, a
+    response without a complete answer ends the run with an explanation and a non-zero exit."""
+    status = resp.get("status") or "completed"
+    texts = [b["text"] for b in output_blocks(resp) if b["type"] == "text"]
+    if texts:
+        print("\n".join(texts).strip())
+    report(resp, price)
+    if status == "completed" and texts:
+        return True
+    if not final and can_resume(resp):
+        return False
+    if status in ("incomplete", "requires_continuation"):
+        usage = resp.get("usage") or {}
+        thought = usage.get("total_thought_tokens") or 0
+        if not texts and thought:
+            why = (f"the model used its whole output budget thinking ({thought:,} tokens; thinking counts toward "
+                   f"the {cap:,}-token output cap) before writing any answer")
+        elif texts:
+            why = f"the answer above was cut off at the {cap:,}-token output cap (thinking included)"
+        else:
+            why = f"the model stopped at the {cap:,}-token output cap"
+        if can_resume(resp):
+            resume = (f"resume it with `gemini.py resume {resp['id']}` (more output, run in the background; it bills "
+                      f"the input and what was generated so far again, mostly at the cached rate)")
+        else:
+            resume = "allow more output with --max-output (runs in the background)"
+        die(f"incomplete: {why}. To get an answer: lower the effort (-t medium), send less, or {resume}.")
+    if status == "failed":
+        errors = resp.get("errors") or resp.get("error") or "no details"
+        die(f"the interaction failed: {json.dumps(errors)[:1000]}")
+    if status == "cancelled":
+        die("the interaction was cancelled")
+    die(f"the response ({status}) had no text:\n" + json.dumps(redact(resp))[:3000])
+    return False
+
+
+def resume_body(resp: dict, level: str | None, cap: int) -> dict:
+    gen: dict = {"max_output_tokens": cap}
+    if level:
+        gen["thinking_level"] = level
+    return {
+        "model": resp.get("model"),
+        "previous_interaction_id": resp["id"],
+        "continuation_token": resp["continuation_token"],
+        "generation_config": gen,
+    }
+
+
+def used_cap(store: Store, resp: dict) -> int:
+    """The output cap the interaction ran with: the API echoes its generation_config."""
+    gen = resp.get("generation_config") or {}
+    return int(gen.get("max_output_tokens") or output_cap(store, resp.get("model") or "", None))
+
+
+def plan_resume(store: Store, resp: dict, requested: int | None, level: str | None,
+                approved: bool) -> tuple[int, dict | None]:
+    """The output cap for a resumed hop and its price, after the cost guard. The hop re-sends the input
+    and everything generated so far, so that is billed again (mostly at the cached rate)."""
+    usage = resp.get("usage") or {}
+    so_far = sum(usage.get(k) or 0 for k in ("total_input_tokens", "total_output_tokens", "total_thought_tokens"))
+    model_id = resp.get("model") or ""
+    previous = (usage.get("total_output_tokens") or 0) + (usage.get("total_thought_tokens") or 0)
+    cap = requested or min(max(2 * previous, SYNC_OUTPUT_CAP), LONG_DECODE_CAP - so_far)
+    if cap <= 0 or cap > LONG_DECODE_CAP - so_far:
+        die(f"--max-output must be between 1 and {LONG_DECODE_CAP - so_far:,} for this interaction")
+    price = current_price(store, model_id)
+    effort = effective_level(store, model_id, level or (resp.get("generation_config") or {}).get("thinking_level"))
+    text, stop = estimate_cost(so_far, expected_output(so_far, effort, cap), cap, price, model_id,
+                               what="tokens of input and earlier output, billed again (priced in full here; caching usually cuts it)")
+    note(f"resuming: {text}")
+    if stop and not approved:
+        die(f"not resumed: {stop} (or: gemini.py resume {resp['id']} --yes)")
+    return cap, price
+
+
+# # ---------------------------------------------------------------- content helpers
 
 def sniff_image_mime(data: bytes) -> str | None:
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
@@ -687,10 +917,33 @@ def cmd_ask(args: argparse.Namespace) -> None:
     text = "\n\n".join(context + [prompt])
 
     model_id, level, price, warnings, line = preflight(store, args.model, "text", args.thinking)
-    estimate = cost_guard(max(1, len(text) // 4) + 1500 * len(images), price, model_id, args.yes)
-    note(f"{line} · {estimate}")
+    tokens_in, counted = estimate_tokens(text) + 1500 * len(images), False
+    if tokens_in >= COUNT_TOKENS_ABOVE:
+        exact = count_tokens(model_id, text)
+        if exact:
+            tokens_in, counted = exact + 1500 * len(images), True
+    effort = effective_level(store, model_id, level)
+    if args.max_output is not None and not 1 <= args.max_output <= LONG_DECODE_CAP - tokens_in:
+        die(f"--max-output must be between 1 and {LONG_DECODE_CAP - tokens_in:,} for this input")
+    cap = output_cap(store, model_id, args.max_output)
+    background = args.background
+    if background is None:
+        background = tokens_in >= BACKGROUND_INPUT_TOKENS or effort in ("high", "xhigh") or cap > SYNC_OUTPUT_CAP
+    elif not background and cap > SYNC_OUTPUT_CAP:
+        die(f"--max-output above {SYNC_OUTPUT_CAP:,} needs background mode; drop --no-background")
+    guess = expected_output(tokens_in, effort, cap)
+    estimate, stop = estimate_cost(tokens_in, guess, cap, price, model_id,
+                                   what="input tokens" + (" (counted)" if counted else ""))
+    if (effort in ("high", "xhigh") and tokens_in >= LARGE_INPUT_WARN) or guess >= 0.8 * cap:
+        warnings.append(
+            f"~{tokens_in:,} input tokens at {effort} effort: thinking counts toward the {cap:,}-token output cap "
+            f"and may use all of it before any answer. Split the input, lower the effort (-t medium), or allow "
+            f"more output (--max-output {min(2 * cap, LONG_DECODE_CAP - tokens_in)}, which costs more)")
+    note(f"{line} · {estimate}" + (" · background" if background else ""))
     for warning in warnings:
         note(f"warning: {warning}")
+    if stop and not args.yes:
+        die(stop)
 
     body: dict = {
         "model": model_id,
@@ -698,13 +951,18 @@ def cmd_ask(args: argparse.Namespace) -> None:
     }
     if args.system:
         body["system_instruction"] = args.system
+    gen: dict = {}
     if level:
-        body["generation_config"] = {"thinking_level": level}
+        gen["thinking_level"] = level
+    if args.max_output is not None or background:
+        gen["max_output_tokens"] = cap   # explicit, so a background run can't decode past the estimate
+    if gen:
+        body["generation_config"] = gen
     if args.cont:
         body["previous_interaction_id"] = args.cont
 
     try:
-        resp = api_request("POST", "/interactions", body, args.timeout)
+        resp = run_interaction(body, args.timeout, background)
     except ApiError as err:
         if err.status == 400 and level and re.search(r"thinking", err.message, re.I):
             record_effort(store, model_id, level, accepted=False)
@@ -719,16 +977,59 @@ def cmd_ask(args: argparse.Namespace) -> None:
 
     if args.raw:
         print(json.dumps(redact(resp), indent=2), file=sys.stderr)
-    texts = [b["text"] for b in output_blocks(resp) if b["type"] == "text"]
-    if not texts:
-        die("response had no text:\n" + json.dumps(redact(resp))[:3000])
-    print("\n".join(texts).strip())
-    usage = resp.get("usage")
-    cost = token_cost(usage, price)
-    tail = [usage_text(usage), f"cost ≈ {money(cost)}" if cost is not None else "cost unknown"]
-    if resp.get("id"):
-        tail.append(f"interaction_id={resp['id']}")
-    note(" · ".join(t for t in tail if t))
+    if deliver(resp, price, cap, final=not args.continue_incomplete):
+        return
+    # The answer was cut off and the user asked to carry on: one more hop, with more room.
+    note("the answer was cut off at the output cap; resuming it (--continue-incomplete)")
+    cap, price = plan_resume(store, resp, None, level, args.yes)
+    try:
+        resp = run_interaction(resume_body(resp, level, cap), args.timeout, background=True)
+    except ApiError as err:
+        die(str(err))
+    if args.raw:
+        print(json.dumps(redact(resp), indent=2), file=sys.stderr)
+    deliver(resp, price, cap)
+
+
+def cmd_fetch(args: argparse.Namespace) -> None:
+    store = Store()
+    try:
+        resp = get_interaction(args.interaction_id)
+        if args.wait:
+            resp = wait_for(resp, args.timeout)
+    except ApiError as err:
+        die(str(err))
+    if args.raw:
+        print(json.dumps(redact(resp), indent=2), file=sys.stderr)
+    if resp.get("status") in RUNNING:
+        report(resp, None)
+        die(f"still running; fetch it again later: gemini.py fetch {args.interaction_id}")
+    model_id = resp.get("model") or ""
+    images = [b for b in output_blocks(resp) if b["type"] == "image"]
+    if images:
+        note(f"this interaction holds {len(images)} image(s); --raw shows the response")
+    deliver(resp, current_price(store, model_id), used_cap(store, resp))
+
+
+def cmd_resume(args: argparse.Namespace) -> None:
+    store = Store()
+    try:
+        resp = get_interaction(args.interaction_id)
+    except ApiError as err:
+        die(str(err))
+    if not can_resume(resp):
+        status = resp.get("status") or "unknown"
+        die(f"interaction {args.interaction_id} can't be resumed (status {status}"
+            + (", no continuation token" if status in ("incomplete", "requires_continuation") else "") + ")")
+    level = (args.thinking or "").lower() or (resp.get("generation_config") or {}).get("thinking_level")
+    cap, price = plan_resume(store, resp, args.max_output, level, args.yes)
+    try:
+        new = run_interaction(resume_body(resp, level, cap), args.timeout, background=True)
+    except ApiError as err:
+        die(str(err))
+    if args.raw:
+        print(json.dumps(redact(new), indent=2), file=sys.stderr)
+    deliver(new, price, cap)
 
 
 def cmd_image(args: argparse.Namespace) -> None:
@@ -736,7 +1037,7 @@ def cmd_image(args: argparse.Namespace) -> None:
     prompt = read_prompt(args.prompt)
     refs = [image_part(Path(p).expanduser()) for p in args.input]
     model_id, _, price, warnings, line = preflight(store, args.model, "image", None)
-    if price and "per_image" in price and price["per_image"] > MAX_INPUT_COST and not args.yes:
+    if price and "per_image" in price and price["per_image"] > MAX_COST and not args.yes:
         die(f"{model_id} costs about ${price['per_image']:g} per image. Confirm with the user, then rerun with --yes.")
     note(line)
     if args.size and args.size.upper() not in ("512", "1K"):
@@ -768,6 +1069,7 @@ def cmd_image(args: argparse.Namespace) -> None:
     images = [b for b in blocks if b["type"] == "image"]
     notes = [b["text"].strip() for b in blocks if b["type"] == "text" and b["text"].strip()]
     if not images:
+        report(resp, None)
         reason = " ".join(notes) if notes else json.dumps(redact(resp))[:3000]
         die(f"no image in the response: {reason}")
     for index, image in enumerate(images):
@@ -914,7 +1216,7 @@ def cmd_doctor(args: argparse.Namespace) -> None:
         ("script", short_path(Path(__file__).resolve())),
         ("api key", key_text),
         ("config", short_path(CONFIG_PATH) + ("" if CONFIG_PATH.exists() else " (not created; built-in defaults)")),
-        ("defaults", f"text {DEFAULT_TEXT_MODEL} · image {DEFAULT_IMAGE_MODEL} · cost guard ${MAX_INPUT_COST:.2f}"),
+        ("defaults", f"text {DEFAULT_TEXT_MODEL} · image {DEFAULT_IMAGE_MODEL} · cost guard ${MAX_COST:.2f}"),
         ("catalog", f"{short_path(store.catalog_path)} · checked {store.catalog.get('verified_on', 'never')}"
                     + (f" ({age} days ago)" if age is not None else "")),
         ("state", short_path(STATE_PATH)),
@@ -973,7 +1275,28 @@ def main() -> None:
     ask.add_argument("-t", "--thinking", help="effort level, e.g. low, medium, high, xhigh (overrides a -m suffix)")
     ask.add_argument("-c", "--continue", dest="cont", metavar="INTERACTION_ID",
                      help="continue an earlier conversation (id is printed on stderr)")
-    ask.set_defaults(handler=cmd_ask)
+    ask.add_argument("--max-output", type=int, metavar="N",
+                     help=f"most output tokens, thinking included (default {SYNC_OUTPUT_CAP:,}); above that runs in the background")
+    ask.add_argument("--background", dest="background", action="store_true", default=None,
+                     help="create the interaction, then poll it, so a dropped connection loses nothing "
+                          f"(automatic from {BACKGROUND_INPUT_TOKENS:,} input tokens, or at high or xhigh effort)")
+    ask.add_argument("--no-background", dest="background", action="store_false", help="hold one connection open instead")
+    ask.add_argument("--continue-incomplete", action="store_true",
+                     help="if the answer is cut off at the output cap, resume it once with more room (cost-guarded)")
+    ask.set_defaults(handler=cmd_ask, background=None)
+
+    fetch = sub.add_parser("fetch", help="get the result of an interaction by id, e.g. after a dropped connection")
+    fetch.add_argument("interaction_id")
+    fetch.add_argument("--no-wait", dest="wait", action="store_false", help="don't wait if it is still running")
+    fetch.set_defaults(handler=cmd_fetch)
+
+    resume = sub.add_parser("resume", help="continue an answer that was cut off at the output cap")
+    resume.add_argument("interaction_id")
+    resume.add_argument("--max-output", type=int, metavar="N",
+                        help="most output tokens for the resumed part (default: twice what was used, at least 65,536)")
+    resume.add_argument("-t", "--thinking", help="effort level (default: as before)")
+    resume.add_argument("--yes", action="store_true", help="the user approved a request over the cost guard")
+    resume.set_defaults(handler=cmd_resume)
 
     image = sub.add_parser("image", help="generate or edit an image")
     image.add_argument("prompt", help='what to draw or change, or "-" to read it from stdin')
@@ -988,7 +1311,9 @@ def main() -> None:
 
     for p in (ask, image):
         p.add_argument("--yes", action="store_true", help="the user approved a request over the cost guard")
-        p.add_argument("--timeout", type=float, default=600, help="seconds to wait (default 600)")
+    for p in (ask, image, fetch, resume):
+        p.add_argument("--timeout", type=float, default=1800,
+                       help="seconds to wait for the answer (default 1800; a background run carries on after it)")
         p.add_argument("--raw", action="store_true", help="also print the full JSON response to stderr")
 
     check = sub.add_parser("check", help="preflight a model and effort without sending a prompt")
