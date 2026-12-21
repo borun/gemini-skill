@@ -498,8 +498,19 @@ class GeminiScriptTest(unittest.TestCase):
         return calls if everything else [c for c in calls if any(a.startswith("--print=") for a in c["args"])]
 
     @staticmethod
-    def prompt_of(call: dict) -> str:
+    def prompt_arg(call: dict) -> str:
         return next(a for a in call["args"] if a.startswith("--print="))
+
+    @classmethod
+    def prompt_of(cls, call: dict) -> str:
+        """The whole question, whether it was on the command line or in a file (long ones; all on Windows)."""
+        pointer = re.match(r"--print=Your full instructions are in (.+?)\. Read that file", cls.prompt_arg(call))
+        return Path(pointer.group(1)).read_text(encoding="utf-8") if pointer else cls.prompt_arg(call)
+
+    @staticmethod
+    def allowed(call: dict) -> list[str]:
+        """The read rules, less the one for the question's own file."""
+        return [r for r in call["settings"]["permissions"]["allow"] if not r.endswith("request.md)")]
 
     def test_agy_is_used_when_installed_and_runs_read_only(self):
         source = self.tmp / "app.py"
@@ -516,7 +527,7 @@ class GeminiScriptTest(unittest.TestCase):
         self.assertEqual(settings["agentMode"], "")                            # not the headless auto mode
         for rule in ("write_file(*)", "command(*)", "unsandboxed(*)", "read_url(*)", "execute_url(*)", "mcp(*)"):
             self.assertIn(rule, settings["permissions"]["deny"])
-        self.assertEqual(settings["permissions"]["allow"], [f"read_file({source.resolve()})"])
+        self.assertEqual(self.allowed(call), [f"read_file({source.resolve()})"])
         self.assertIn(str(source.resolve()), self.prompt_of(call))
         self.assertIn("Review this", self.prompt_of(call))
         self.assertIn("--disable-slash-commands", call["args"])
@@ -549,7 +560,7 @@ class GeminiScriptTest(unittest.TestCase):
         diff = "diff --git a/x.py b/x.py\n+new line\n"
         self.assertOk(self.agy("ask", "Review this diff", "-f", "-", stdin=diff))
         (call,) = self.agy_calls()
-        (rule,) = call["settings"]["permissions"]["allow"]
+        (rule,) = self.allowed(call)
         path = Path(rule[len("read_file("):-1])
         self.assertEqual(path.name, "stdin.diff")
         self.assertEqual(path.read_text(encoding="utf-8"), diff)
@@ -623,7 +634,7 @@ class GeminiScriptTest(unittest.TestCase):
         result = self.agy("ask", "Review", "--repo", str(repo))
         self.assertOk(result)
         (call,) = self.agy_calls()
-        allow, deny = call["settings"]["permissions"]["allow"], call["settings"]["permissions"]["deny"]
+        allow, deny = self.allowed(call), call["settings"]["permissions"]["deny"]
         root = repo.resolve()
         self.assertEqual(allow, [f"read_file({root})"])
         for blocked in (root / ".env", root / "src" / "server.pem", root / ".git", root / "node_modules",
@@ -852,10 +863,26 @@ class GeminiScriptTest(unittest.TestCase):
         self.assertEqual(fetch.returncode, 1)
         self.assertIn("agy conversation id", fetch.stderr)
 
+    def test_agy_question_in_a_file_works_like_one_on_the_command_line(self):
+        # The path every question takes on Windows, tested on every platform.
+        in_file = {"GEMINI_AGY_PROMPT_FILE": "1"}
+        source = self.tmp / "app.py"
+        source.write_text("x = 1\n")
+        result = self.agy("ask", "Review this", "-f", "app.py", env=in_file)
+        self.assertOk(result)
+        call = self.agy_calls()[-1]
+        self.assertIn("Your full instructions are in", self.prompt_arg(call))
+        self.assertIn("Review this", self.prompt_of(call))
+        self.assertIn(str(source.resolve()), self.prompt_of(call))
+        self.assertEqual(self.allowed(call), [f"read_file({source.resolve()})"])
+        self.assertEqual(len(call["settings"]["permissions"]["allow"]), 2)       # plus the question's file
+        self.assertEqual(self.agy("ask", "AGY_QUOTA_HIT", env=in_file).returncode, 1)
+        self.assertIn("Gemini tried a blocked action", self.agy("ask", "AGY_SHELL", env=in_file).stderr)
+
     def test_agy_long_question_goes_in_a_file(self):
         self.assertOk(self.agy("ask", "Q" * 9000))
         (call,) = self.agy_calls()
-        self.assertLess(len(self.prompt_of(call)), 500)
+        self.assertLess(len(self.prompt_arg(call)), 500)
         (rule,) = call["settings"]["permissions"]["allow"]
         request = Path(rule[len("read_file("):-1])
         self.assertEqual(request.name, "request.md")

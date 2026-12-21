@@ -12,6 +12,7 @@ lower it; FAKE_AGY_INPUT sets a run's input tokens; FAKE_AGY_SIGNED_OUT makes `u
 
 import json
 import os
+import re
 import sys
 import uuid
 
@@ -112,6 +113,10 @@ def main():
         return
 
     prompt = next((a.split("=", 1)[1] for a in args if a.startswith("--print=")), "")
+    pointer = re.match(r"Your full instructions are in (.+?)\. Read that file", prompt)
+    if pointer:   # the question was passed in a file (long questions; every question on Windows)
+        with open(pointer.group(1), encoding="utf-8") as request:
+            prompt = request.read()
     model = value(args, "--model") or "default"
     spend_quota()
     cid = value(args, "--conversation") or str(uuid.uuid4())

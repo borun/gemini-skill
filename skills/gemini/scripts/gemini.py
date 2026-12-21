@@ -1603,7 +1603,8 @@ def cmd_ask_agy(args: argparse.Namespace, command: list[str]) -> None:
     text = agy_prompt(prompt, args.system, listed, folders)
     prompt_arg = text
     # On Windows the question always goes in a file: a .cmd wrapper around agy would cut a multi-line argument.
-    if len(text) > AGY_INLINE_LIMIT or sys.platform == "win32":
+    # GEMINI_AGY_PROMPT_FILE=1 does the same elsewhere (for other wrappers, and to test that path anywhere).
+    if len(text) > AGY_INLINE_LIMIT or sys.platform == "win32" or os.environ.get("GEMINI_AGY_PROMPT_FILE") == "1":
         request = write("request.md", text)
         files.append(str(request))
         prompt_arg = f"Your full instructions are in {request}. Read that file in full and follow it."
