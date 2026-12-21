@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Self-maintaining command-line client for the Gemini API (Interactions API).
+"""Self-maintaining command-line client for Gemini: through the Antigravity CLI (agy) on the quota of a
+Google AI plan, or through the Gemini API (Interactions API) with an API key.
 
   gemini.py ask    "question" [-f FILE ...] [-m MODEL[-EFFORT]] [-s SYSTEM] [-t LEVEL] [-c ID] [--yes]
+                   [--via auto|agy|api] [--repo DIR]
                    [--max-output N] [--background | --no-background] [--continue-incomplete]
   gemini.py fetch  INTERACTION_ID        (the result of a run whose connection dropped)
   gemini.py resume INTERACTION_ID [--max-output N] [--yes]   (an answer cut off at the output cap)
@@ -11,9 +13,16 @@
   gemini.py doctor
   gemini.py catalog
 
+Routes: `ask` goes through agy when it is installed (--via auto, the default), and
+through the API otherwise; --via agy or --via api picks one. Images always use the
+API. On the agy route every run is read-only: a per-run settings override denies
+file writes, shell commands, the web and MCP tools, and lets Gemini read only the
+files the request names (with --repo, one folder too, minus secret-looking files).
+This script runs the official agy unmodified and never reads its login.
+
 Model aliases (neon, carbon, flash, nb, ...) are resolved against Google's live
-model list for your key, newest stable version first, so new releases need no
-edits. The API is the judge of effort levels: what it accepts or rejects is
+model list for your key (or agy's model list), newest stable version first, so new
+releases need no edits. The API is the judge of effort levels: what it accepts or rejects is
 remembered. Prices are not published by the API, so they live in catalog.json:
 the copy bundled with the skill, or a user copy in the config directory,
 whichever was checked more recently.
@@ -21,9 +30,10 @@ whichever was checked more recently.
 API key lookup order: $GEMINI_API_KEY, $GOOGLE_API_KEY, then the system keychain
 (macOS Keychain or Linux Secret Service) item with service name "gemini-api-key".
 
-Settings: ~/.config/gemini-skill/config.json, e.g. {"default_model": "neon-high", "max_cost": 1},
-or the environment variables GEMINI_DEFAULT_MODEL, GEMINI_DEFAULT_IMAGE_MODEL
-and GEMINI_MAX_COST, which take precedence. (max_input_cost / GEMINI_MAX_INPUT_COST,
+Settings: ~/.config/gemini-skill/config.json, e.g. {"default_model": "neon-high", "max_cost": 1, "via": "auto"},
+or the environment variables GEMINI_DEFAULT_MODEL, GEMINI_DEFAULT_IMAGE_MODEL,
+GEMINI_MAX_COST and GEMINI_VIA, which take precedence. GEMINI_AGY (or "agy_path")
+names the agy executable if it isn't on PATH. (max_input_cost / GEMINI_MAX_INPUT_COST,
 from 1.0, are still read.)
 """
 
@@ -33,11 +43,13 @@ import argparse
 import base64
 import datetime as dt
 import difflib
+import fnmatch
 import http.client
 import json
 import mimetypes
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -46,7 +58,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 API_BASE = os.environ.get(
     "GEMINI_API_BASE", "https://generativelanguage.googleapis.com/v1beta"
@@ -102,6 +114,7 @@ def _setting(env: str, key: str, default):
 
 DEFAULT_TEXT_MODEL = str(_setting("GEMINI_DEFAULT_MODEL", "default_model", "hydrogen"))
 DEFAULT_IMAGE_MODEL = str(_setting("GEMINI_DEFAULT_IMAGE_MODEL", "default_image_model", "nb"))
+VIA = str(_setting("GEMINI_VIA", "via", "auto")).lower()
 
 
 def _max_cost() -> float:
@@ -118,6 +131,33 @@ def _max_cost() -> float:
 
 
 MAX_COST = _max_cost()
+
+
+def _number(env: str, key: str, default: float | None) -> float | None:
+    """A numeric setting, where 0 is a real value."""
+    value = os.environ.get(env)
+    if value in (None, ""):
+        value = CONFIG.get(key)
+    if value in (None, ""):
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        print(f"[gemini] ignoring {env} / {key}={value!r}: not a number", file=sys.stderr)
+        return default
+
+
+# Usage safeguards. API: MAX_COST per request, and an optional monthly budget for the spend this script
+# tallies. agy: the most of a quota window one request may use, and when to warn that a window runs low.
+# CONFIRM "always" makes every request wait for the user's OK (--yes); "over-limit" only those over a limit.
+MONTHLY_BUDGET = _number("GEMINI_MONTHLY_BUDGET", "monthly_budget", None)
+BUDGET_WARN_SHARE = 0.8
+MAX_QUOTA = _number("GEMINI_MAX_QUOTA", "max_quota", 5.0)
+QUOTA_WARN = _number("GEMINI_QUOTA_WARN", "quota_warn", 20.0)
+CONFIRM = str(_setting("GEMINI_CONFIRM", "confirm", "over-limit")).lower()
+if CONFIRM not in ("over-limit", "always"):
+    print(f'[gemini] ignoring confirm={CONFIRM!r}: use "over-limit" or "always"', file=sys.stderr)
+    CONFIRM = "over-limit"
 
 _V = r"(\d+(?:\.\d+)*)"
 # Alias -> pattern over live model IDs. Only exact matches count, so previews,
@@ -588,6 +628,12 @@ def expected_output(tokens_in: int, level: str, cap: int) -> int:
     return min(cap, int(base + share * tokens_in))
 
 
+def expected_cost(tokens_in: int, tokens_out: int, price: dict | None) -> float | None:
+    if price and "input" in price and "output" in price:
+        return (tokens_in * price["input"] + tokens_out * price["output"]) / 1_000_000
+    return None
+
+
 def estimate_cost(tokens_in: int, tokens_out: int, cap: int, price: dict | None, model_id: str,
                   what: str = "input tokens") -> tuple[str, str | None]:
     """The estimate for the preflight line (input plus the likely thinking and answer), and why the cost
@@ -600,11 +646,10 @@ def estimate_cost(tokens_in: int, tokens_out: int, cap: int, price: dict | None,
                 f"(at most {money(cost_cap)} at the {cap:,}-token output cap)")
         if cost_in + cost_out > MAX_COST:
             return text, (f"the estimated cost, {money(cost_in + cost_out)} on {model_id}, is over the "
-                          f"${MAX_COST:.2f} guard. Confirm with the user, then rerun with --yes.")
+                          f"${MAX_COST:.2f} guard")
         return text, None
     if tokens_in > MAX_INPUT_TOKENS_UNPRICED:
-        return f"~{tokens_in:,} {what}", (f"~{tokens_in:,} {what} on {model_id}, whose price is unknown. "
-                                          f"Confirm with the user, then rerun with --yes.")
+        return f"~{tokens_in:,} {what}", f"~{tokens_in:,} {what} on {model_id}, whose price is unknown"
     return f"~{tokens_in:,} {what}", None
 
 
@@ -665,17 +710,85 @@ def run_interaction(body: dict, timeout: float, background: bool) -> dict:
     return wait_for(created, timeout)
 
 
-def report(resp: dict, price: dict | None) -> None:
-    """The usage and cost line, printed for every answer, partial answer or failure alike."""
+def month_key() -> str:
+    return TODAY.strftime("%Y-%m")
+
+
+def spend_text(value: float) -> str:
+    return "$0" if value <= 0 else money(value)
+
+
+def month_spend(store: Store) -> float:
+    """This month's API spend as tallied by this script (estimates; other use of the key isn't seen)."""
+    return float(((store.state.get("api_spend") or {}).get("months") or {}).get(month_key(), 0.0))
+
+
+def record_spend(store: Store | None, cost: float | None, iid: str | None) -> None:
+    """Add an API call's estimated cost to this month's tally, once per interaction."""
+    if store is None or not cost or cost <= 0:
+        return
+    ledger = store.state.setdefault("api_spend", {})
+    counted = ledger.setdefault("counted", [])
+    if iid and iid in counted:
+        return
+    months = ledger.setdefault("months", {})
+    months[month_key()] = round(float(months.get(month_key(), 0.0)) + cost, 6)
+    if iid:
+        counted.append(iid)
+        del counted[:-200]
+    store.dirty = True
+    store.save()
+
+
+def budget_status(store: Store, cost: float | None) -> tuple[str, str | None, str | None]:
+    """(this month's spend, for status lines; why the budget stops a request of this cost, or None;
+    a warning that the budget is nearly used, or None)."""
+    spent = month_spend(store)
+    if MONTHLY_BUDGET is None:
+        return f"this month ≈ {spend_text(spent)}", None, None
+    text = f"this month ≈ {spend_text(spent)} of the ${MONTHLY_BUDGET:g} budget"
+    if cost is not None and spent + cost > MONTHLY_BUDGET:
+        return text, (f"this request (≈ {money(cost)}) would take this month's API spend past the "
+                      f"${MONTHLY_BUDGET:g} budget ({spend_text(spent)} so far)"), None
+    if MONTHLY_BUDGET > 0 and spent >= BUDGET_WARN_SHARE * MONTHLY_BUDGET:
+        return text, None, (f"API spend this month is {spend_text(spent)}, {spent / MONTHLY_BUDGET:.0%} of the "
+                            f"${MONTHLY_BUDGET:g} budget")
+    return text, None, None
+
+
+def report(resp: dict, price: dict | None, store: Store | None = None) -> None:
+    """The usage and cost line, printed for every answer, partial answer or failure alike. With a store,
+    the cost is added to this month's tally, which the line then shows."""
     usage = resp.get("usage")
     cost = token_cost(usage, price)
+    record_spend(store, cost, resp.get("id"))
     tail = []
     if resp.get("status") and resp.get("status") != "completed":
         tail.append(f"status={resp['status']}")
     tail += [usage_text(usage), f"cost ≈ {money(cost)}" if cost is not None else "cost unknown"]
+    warning = None
+    if store is not None:
+        month, _, warning = budget_status(store, None)
+        tail.append(month)
     if resp.get("id"):
         tail.append(f"interaction_id={resp['id']}")
     note(" · ".join(t for t in tail if t))
+    if warning:
+        note(f"warning: {warning}")
+
+
+def gate(reasons: list[str], approved: bool, estimate_only: bool, summary: str) -> bool:
+    """Apply the safeguards. With --estimate, print the summary and whether the request needs the user's
+    OK, and return False (send nothing). Otherwise stop if a reason applies and the user hasn't approved."""
+    if CONFIRM == "always":
+        reasons = reasons + ["confirm is set to always, so every request waits for the user's OK"]
+    if estimate_only:
+        print(f"estimate: {summary}")
+        print("needs the user's OK first: " + "; ".join(reasons) if reasons else "within the limits: OK to send")
+        return False
+    if reasons and not approved:
+        die("not sent: " + "; ".join(reasons) + ". Tell the user the estimate, then rerun with --yes if they agree.")
+    return True
 
 
 def can_resume(resp: dict) -> bool:
@@ -683,14 +796,14 @@ def can_resume(resp: dict) -> bool:
         and bool(resp.get("id"))
 
 
-def deliver(resp: dict, price: dict | None, cap: int, final: bool = True) -> bool:
+def deliver(resp: dict, price: dict | None, cap: int, final: bool = True, store: Store | None = None) -> bool:
     """Print the answer and the cost line. Returns True when the answer is complete. With final=True, a
     response without a complete answer ends the run with an explanation and a non-zero exit."""
     status = resp.get("status") or "completed"
     texts = [b["text"] for b in output_blocks(resp) if b["type"] == "text"]
     if texts:
         print("\n".join(texts).strip())
-    report(resp, price)
+    report(resp, price, store)
     if status == "completed" and texts:
         return True
     if not final and can_resume(resp):
@@ -751,11 +864,19 @@ def plan_resume(store: Store, resp: dict, requested: int | None, level: str | No
         die(f"--max-output must be between 1 and {LONG_DECODE_CAP - so_far:,} for this interaction")
     price = current_price(store, model_id)
     effort = effective_level(store, model_id, level or (resp.get("generation_config") or {}).get("thinking_level"))
-    text, stop = estimate_cost(so_far, expected_output(so_far, effort, cap), cap, price, model_id,
+    guess = expected_output(so_far, effort, cap)
+    text, stop = estimate_cost(so_far, guess, cap, price, model_id,
                                what="tokens of input and earlier output, billed again (priced in full here; caching usually cuts it)")
-    note(f"resuming: {text}")
-    if stop and not approved:
-        die(f"not resumed: {stop} (or: gemini.py resume {resp['id']} --yes)")
+    month, over_budget, warning = budget_status(store, expected_cost(so_far, guess, price))
+    note(f"resuming: {text} · {month}")
+    if warning:
+        note(f"warning: {warning}")
+    reasons = [r for r in (stop, over_budget) if r]
+    if CONFIRM == "always":
+        reasons.append("confirm is set to always, so every request waits for the user's OK")
+    if reasons and not approved:
+        die(f"not resumed: {'; '.join(reasons)}. Tell the user the estimate; if they agree: "
+            f"gemini.py resume {resp['id']} --yes")
     return cap, price
 
 
@@ -891,9 +1012,721 @@ def preflight(store: Store, spec: str, kind: str, level_override: str | None) ->
     return model_id, level, price, warnings, " · ".join(parts)
 
 
+# ---------------------------------------------------------------- the agy route (Antigravity CLI)
+#
+# `agy -p` runs the official, unmodified Antigravity CLI headless, on the quota of the user's Google AI
+# plan. Google's Antigravity terms allow calling it this way, as a tool or subagent of another agent; they
+# forbid reusing its login (OAuth tokens) in other software, so this script never reads it: agy signs in
+# by itself. Headless agy runs in auto mode by default and would edit files and run commands unasked, so
+# every run gets a settings override: default mode, writes, shell, web and MCP denied, and reads allowed
+# only for the files the request names (plus, with --repo, a folder minus secret-looking files).
+
+AGY_DIR = (CACHE_DIR / "agy").resolve()   # absolute, since agy runs in another folder
+AGY_WORKSPACE = AGY_DIR / "workspace"     # agy's working folder, kept empty
+AGY_RUNS = AGY_DIR / "runs"               # per-run files: piped-in text, long questions, settings
+AGY_MODEL_TTL = 24 * 3600
+AGY_INLINE_LIMIT = 8_000                  # a longer question goes in a file, not on the command line
+AGY_KEEP_DAYS = 14
+AGY_LEVELS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+AGY_DEFAULT_LEVEL = "high"
+AGY_DENY = ["write_file(*)", "command(*)", "unsandboxed(*)", "read_url(*)", "execute_url(*)",
+            "download_url(*)", "mcp(*)"]
+AGY_MODEL_ID = re.compile(rf"gemini-(?:{_V}-)?([a-z][a-z-]*?)-({'|'.join(AGY_LEVELS)})")
+FAMILY_ORDER = ["carbon", "neon", "argon", "helium", "hydrogen", "flash", "lite"]
+UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
+QUOTA_LABELS = {"five hour limit remaining": "5-hour", "weekly limit remaining": "weekly"}
+# --repo never lets Gemini open these: dependencies and caches are big and rarely matter to a review, and
+# .git can hold credentials in remote URLs.
+REPO_SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".tox", ".mypy_cache",
+                  ".pytest_cache", ".gradle", "pods", "deriveddata", ".terraform"}   # compared in lower case
+SECRET_DIRS = {".ssh", ".aws", ".gnupg", ".kube", ".azure", ".gcloud", ".docker"}
+SECRET_FILES = [".env", ".env.*", "*.env", "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "*.keystore",
+                "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*", ".npmrc", ".pypirc", ".netrc", "_netrc",
+                ".git-credentials", ".htpasswd", "credentials", "credentials.*", "*credentials*.json",
+                "secrets.*", "*.secret", "*.secrets", "service-account*.json", "*.tfvars", "*.tfstate",
+                "*.tfstate.*", "kubeconfig", "*.kubeconfig", "oauth_creds.json", "token.json"]
+NOT_SECRET = [".env.example", ".env.sample", ".env.template", ".env.dist", "*.pub"]
+REPO_MAX_FILES = 200_000
+REPO_MAX_BLOCKED = 1_000
+# agy's permission rules are written tool(path); a blocked path with these characters might be read as a
+# pattern or break the rule, and a deny rule that silently fails to match would leak the file.
+RULE_UNSAFE = re.compile(r"[*?\[\]()]")
+
+
+def agy_command() -> list[str] | None:
+    """How to run agy, or None if it isn't installed. GEMINI_AGY or the config's agy_path name it; "none"
+    turns the agy route off."""
+    configured = os.environ.get("GEMINI_AGY") or CONFIG.get("agy_path")
+    if configured and str(configured).lower() == "none":
+        return None
+    if configured:
+        path = Path(str(configured)).expanduser().resolve()    # absolute, since agy runs in another folder
+        if not path.is_file():
+            return None
+        return [sys.executable, str(path)] if path.suffix == ".py" else [str(path)]
+    found = shutil.which("agy")
+    return [found] if found else None
+
+
+def pick_route(requested: str | None, cont: str | None = None) -> tuple[str, list[str] | None]:
+    """("agy", command) or ("api", None). Auto uses agy when it is installed, but a follow-up to an API
+    conversation stays on the API."""
+    via = (requested or VIA).lower()
+    if via not in ("auto", "agy", "api"):
+        die(f'unknown route "{via}": use auto, agy or api')
+    agy_conversation = bool(cont and UUID.fullmatch(cont))
+    if via == "api":
+        if agy_conversation:
+            die(f"{cont} is an agy conversation; continue it on agy (drop --via api), or start a new API conversation")
+        return "api", None
+    command = agy_command()
+    if via == "agy":
+        if not command:
+            die("agy (the Antigravity CLI) was not found. Install it and sign in with `agy login`, set GEMINI_AGY "
+                "to its path, or use the paid API with --via api (only with the user's OK).")
+        return "agy", command
+    if cont and not agy_conversation:
+        return "api", None
+    if command:
+        return "agy", command
+    if agy_conversation:
+        die(f"{cont} is an agy conversation, but agy isn't available here. Install it or set GEMINI_AGY; "
+            "the paid API can't continue it.")
+    configured = os.environ.get("GEMINI_AGY") or CONFIG.get("agy_path")
+    if configured and str(configured).lower() != "none":
+        note("the agy path set in GEMINI_AGY / agy_path doesn't exist; using the API")
+    return "api", None
+
+
+def run_agy(command: list[str], args: list[str], timeout: float, cwd: Path | None = None) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(command + args, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              stdin=subprocess.DEVNULL, timeout=timeout, cwd=str(cwd) if cwd else None)
+    except OSError as err:
+        die(f"could not run agy ({command[-1]}): {err}")
+        raise
+
+
+def agy_problem(text: str) -> tuple[str | None, str]:
+    """("auth" | "quota" | None, advice) for an agy error message."""
+    if re.search(r"not signed in|sign in|log ?in|unauthenticated|authenticat", text, re.I):
+        return "auth", ("agy isn't signed in. Ask the user to run `agy login` in their own terminal; "
+                        "never handle their Google sign-in yourself.")
+    if re.search(r"quota|rate.?limit|resource.?exhausted|\b429\b|usage limit|limit (?:reached|exceeded)", text, re.I):
+        return "quota", ("this looks like the Antigravity usage limit; `agy usage` shows when it resets. "
+                         "The paid API (--via api) is an option only with the user's OK.")
+    return None, ""
+
+
+def agy_models(command: list[str], store: Store, refresh: bool = False) -> dict:
+    """{model_id: label} from `agy models`, cached for a day."""
+    cache = store.state.get("agy_models") or {}
+    if cache.get("items") and time.time() - cache.get("fetched_at", 0) < AGY_MODEL_TTL and not refresh:
+        return cache["items"]
+    try:
+        proc = run_agy(command, ["models"], 120)
+        detail = (proc.stderr or proc.stdout).strip()[-500:]
+    except subprocess.TimeoutExpired:
+        proc, detail = None, "agy models timed out"
+    items: dict = {}
+    if proc is not None and proc.returncode == 0:
+        for line in proc.stdout.splitlines():
+            parts = line.strip().split("\t")
+            if parts[0] and " " not in parts[0] and parts[0][0].isalnum():
+                items[parts[0]] = parts[1].strip() if len(parts) > 1 else parts[0]
+    if items:
+        store.state["agy_models"] = {"fetched_at": time.time(), "items": items}
+        store.dirty = True
+        return items
+    if cache.get("items"):
+        note(f"could not refresh agy's model list ({detail or 'no details'}); using the cached copy")
+        return cache["items"]
+    kind, advice = agy_problem(detail)
+    die(f"could not get agy's model list: {detail or 'no details'}" + (f"\n  {advice}" if kind else ""))
+    return {}
+
+
+def agy_offers(items: dict) -> dict:
+    """{family: {version: {level: model_id}}} for the Gemini models agy offers; version () means unnumbered."""
+    found: dict = {}
+    for model_id in items:
+        m = AGY_MODEL_ID.fullmatch(model_id)
+        if m:
+            version = version_key(m.group(1)) if m.group(1) else ()
+            found.setdefault(m.group(2), {}).setdefault(version, {})[m.group(3)] = model_id
+    return found
+
+
+def agy_families(items: dict) -> dict:
+    """{family: {"version": (4,), "levels": {level: model_id}}}: the newest version of each Gemini family."""
+    return {family: {"version": max(versions), "levels": versions[max(versions)]}
+            for family, versions in agy_offers(items).items()}
+
+
+def level_order(levels) -> list[str]:
+    return sorted(levels, key=lambda lvl: AGY_LEVELS.index(lvl) if lvl in AGY_LEVELS else len(AGY_LEVELS))
+
+
+def agy_default_level(levels: list[str]) -> str:
+    """high where offered, else the highest level below it."""
+    ordered = level_order(levels)
+    if AGY_DEFAULT_LEVEL in ordered:
+        return AGY_DEFAULT_LEVEL
+    below = [lvl for lvl in ordered if lvl in AGY_LEVELS and AGY_LEVELS.index(lvl) < AGY_LEVELS.index(AGY_DEFAULT_LEVEL)]
+    return below[-1] if below else ordered[0]
+
+
+def family_sort(name: str) -> tuple[int, str]:
+    return (FAMILY_ORDER.index(name) if name in FAMILY_ORDER else len(FAMILY_ORDER), name)
+
+
+def agy_resolve(spec: str, level_override: str | None, items: dict) -> tuple[str, str, str]:
+    """(model_id, family, level) for neon, neon-high, gemini-4-neon or gemini-4-neon-high. Dies if agy
+    doesn't offer it. agy also serves non-Gemini models; this skill asks Gemini only."""
+    text = spec.strip().lower()
+    level = (level_override or "").lower() or None
+    if text in items or text.startswith(("claude", "gpt")):
+        if not text.startswith("gemini-"):
+            die(f'"{spec}" isn\'t a Gemini model. agy offers it, but this skill is for consulting Gemini.')
+        m = AGY_MODEL_ID.fullmatch(text)
+        if text in items and (level is None or (m and m.group(3) == level)):
+            return text, (m.group(2) if m else text), (m.group(3) if m else "")
+    m = AGY_MODEL_ID.fullmatch(text)
+    if m:
+        pinned, family, level = m.group(1), m.group(2), level or m.group(3)
+    else:
+        base, sep, suffix = text.rpartition("-")
+        if sep and suffix in AGY_LEVELS:
+            text, level = base, level or suffix
+        named = re.fullmatch(rf"gemini-(?:{_V}-)?([a-z][a-z-]*)", text)
+        pinned, family = (named.group(1), named.group(2)) if named else (None, text)
+    offers = agy_offers(items)
+    if family not in offers:
+        families = agy_families(items)
+        options = list(families) + [f"{f}-{lvl}" for f, e in families.items() for lvl in e["levels"]]
+        close = difflib.get_close_matches(spec.lower(), options, n=3, cutoff=0.6)
+        offered = ", ".join(sorted(families, key=family_sort)) or "none"
+        hint = f" Did you mean: {', '.join(close)}?" if close else ""
+        die(f'"{spec}" isn\'t a Gemini model agy offers you (it has: {offered}).{hint} The paid API has more '
+            f"models: add --via api, only with the user's OK.")
+    versions = offers[family]
+    if pinned:   # a version in the spec pins it: never substitute another
+        if version_key(pinned) not in versions:
+            have = ", ".join(".".join(map(str, v)) or "unnumbered" for v in sorted(versions))
+            die(f"agy doesn't offer version {pinned} of {family} (it has: {have}). Ask for {family} to get the newest.")
+        offered_levels = versions[version_key(pinned)]
+    else:
+        offered_levels = versions[max(versions)]
+    levels = level_order(offered_levels)
+    level = level or agy_default_level(levels)
+    if level not in offered_levels:
+        if level in AGY_LEVELS:
+            lower = [lvl for lvl in levels if lvl in AGY_LEVELS and AGY_LEVELS.index(lvl) < AGY_LEVELS.index(level)]
+            better = lower[-1] if lower else levels[0]
+        else:
+            better = agy_default_level(levels)
+        die(f"{family} through agy offers effort {', '.join(levels)}, not {level}. Nearest: {better} "
+            f"(-m {family}-{better}).")
+    return offered_levels[level], family, level
+
+
+def agy_quota(command: list[str]) -> tuple[list[dict] | None, str]:
+    """The Gemini rows of `agy usage` ({"label", "left" (percent), "reset"}), or None and the error."""
+    try:
+        proc = run_agy(command, ["usage"], 60)
+    except subprocess.TimeoutExpired:
+        return None, "agy usage timed out"
+    if proc.returncode != 0:
+        return None, (proc.stderr or proc.stdout).strip()[-500:]
+    rows = []
+    for line in proc.stdout.splitlines():
+        parts = [p.strip() for p in line.split("\t")]
+        if len(parts) < 3 or not parts[0].lower().startswith("gemini"):
+            continue
+        m = re.search(r"(\d+(?:\.\d+)?)\s*%", parts[2])
+        if m:
+            rows.append({"label": QUOTA_LABELS.get(parts[1].lower(), parts[1]), "left": float(m.group(1)),
+                         "reset": parts[3] if len(parts) > 3 else ""})
+    return rows, ""
+
+
+def local_time(iso: str) -> str:
+    try:
+        when = dt.datetime.fromisoformat(iso.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return iso or "at an unknown time"
+    return when.astimezone().strftime("%a %d %b %H:%M")
+
+
+def quota_text(rows: list[dict]) -> str:
+    return "quota left: " + ", ".join(f"{r['label']} {r['left']:g}%" for r in rows)
+
+
+def looks_secret(name: str) -> bool:
+    low = name.lower()
+    if any(fnmatch.fnmatchcase(low, pattern) for pattern in NOT_SECRET):
+        return False
+    return any(fnmatch.fnmatchcase(low, pattern) for pattern in SECRET_FILES)
+
+
+def check_repo_folder(name: str) -> Path:
+    """The --repo folder, resolved, or die if it is too broad or sits inside a folder --repo keeps out."""
+    folder = Path(name).expanduser().resolve()
+    if not folder.is_dir():
+        die(f"not a folder: {name}")
+    home = Path.home().resolve()
+    if folder == Path(folder.anchor) or home == folder or home.is_relative_to(folder):
+        die(f"--repo {name} is too broad: it holds your home folder. Name a project folder.")
+    inside = [part for part in folder.parts if part.lower() in SECRET_DIRS or part.lower() == ".git"]
+    if inside:
+        die(f"--repo {name} is inside {inside[0]}, which --repo keeps Gemini out of")
+    return folder
+
+
+def screen_folder(folder: Path) -> tuple[list[str], int]:
+    """What --repo must keep Gemini out of under folder (secret-looking files and folders, dependencies,
+    caches, .git, and every symlink, which could point anywhere), and how many files were screened."""
+    blocked: list[str] = []
+    seen = 0
+    for root, dirs, files in os.walk(folder):
+        kept = []
+        for name in dirs:
+            path = os.path.join(root, name)
+            if name.lower() in REPO_SKIP_DIRS or name.lower() in SECRET_DIRS or os.path.islink(path):
+                blocked.append(path)
+            else:
+                kept.append(name)
+        dirs[:] = kept
+        for name in files:
+            seen += 1
+            path = os.path.join(root, name)
+            if looks_secret(name) or os.path.islink(path):
+                blocked.append(path)
+        if seen > REPO_MAX_FILES:
+            die(f"{folder} has over {REPO_MAX_FILES:,} files, too many to screen for secrets; name a smaller folder")
+        if len(blocked) > REPO_MAX_BLOCKED:
+            die(f"{folder} has over {REPO_MAX_BLOCKED:,} secret-looking files, symlinks or dependency folders; "
+                "name a smaller folder")
+    unsafe = [path for path in blocked if RULE_UNSAFE.search(path)]
+    if unsafe:
+        die(f"--repo can't safely block {unsafe[0]}: its path has characters ({' '.join('*?[]()')}) that agy's "
+            "permission rules may treat as a pattern. Pass the files the question needs with -f instead.")
+    return blocked, seen
+
+
+def agy_prompt(prompt: str, system: str | None, listed: list[str], folders: list[str]) -> str:
+    parts = [system.strip()] if system and system.strip() else []
+    parts.append("This is a one-off request from a script. You can only read files: editing, shell commands, "
+                 "the web and MCP tools are blocked for this run, so don't try them.")
+    if listed:
+        parts.append("Read each of these files in full before you answer; page through long files to the end:\n"
+                     + "\n".join(f"- {item}" for item in listed))
+    if folders:
+        parts.append("You may also open other files under " + ", ".join(folders) + " for context. Secret files, "
+                     "dependencies and .git there are blocked; skip them.")
+    else:
+        parts.append("Don't open any other files: nothing else is readable, and trying ends the run without an answer.")
+    parts.append("Request:\n" + prompt)
+    return "\n\n".join(parts)
+
+
+def agy_cleanup() -> None:
+    """Remove run folders older than AGY_KEEP_DAYS, and anything that old in agy's working folder."""
+    cutoff = time.time() - AGY_KEEP_DAYS * 86400
+    for folder in (AGY_RUNS, AGY_WORKSPACE):
+        try:
+            entries = list(folder.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                if entry.stat().st_mtime < cutoff:
+                    shutil.rmtree(entry) if entry.is_dir() else entry.unlink()
+            except OSError:
+                pass
+
+
+def agy_report(data: dict, model_id: str) -> None:
+    usage = data.get("usage") or {}
+    counts = [f"{label}={usage[key]:,}" for label, key in
+              (("in", "input_tokens"), ("out", "output_tokens"), ("thought", "thinking_tokens"), ("cached", "cache_read_tokens"))
+              if isinstance(usage.get(key), int) and usage[key]]
+    tail = [f"agy {model_id}", "tokens " + " ".join(counts) if counts else ""]
+    if isinstance(data.get("duration_seconds"), (int, float)):
+        tail.append(f"{data['duration_seconds']:.0f}s")
+    tail.append("on your Google AI plan's quota, no API charge")
+    if data.get("conversation_id"):
+        tail.append(f"conversation_id={data['conversation_id']}")
+    note(" · ".join(t for t in tail if t))
+
+
+def agy_json(stdout: str) -> dict:
+    """agy's JSON result. agy updates itself and may print a notice first, so fall back to the last line
+    that parses as a JSON object."""
+    candidates = [stdout] + [line for line in reversed(stdout.splitlines()) if line.lstrip().startswith("{")]
+    for text in candidates:
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+    return {}
+
+
+AGY_BASE_TOKENS = 5_000      # a run's own tokens beyond the request's content, before calibration
+AGY_MIN_SAMPLES = 3          # measured runs, and
+AGY_MIN_WORK = 200_000       # tokens across them, before a quota estimate is shown
+AGY_KEEP_SAMPLES = 50
+AGY_SETTLE_SECONDS = 600     # a later drop this soon after a run is counted toward it
+AGY_SETTLE_MAX = 5           # ... unless it's larger than this, which points to other use
+
+
+def agy_work(usage: dict) -> int:
+    """A run's tokens as the quota estimate counts them: input, output and thinking. Cached reads, which
+    are usually discounted, are left out."""
+    return sum(int(usage[k]) for k in ("input_tokens", "output_tokens", "thinking_tokens")
+               if isinstance(usage.get(k), (int, float)))
+
+
+def agy_samples(store: Store) -> list[dict]:
+    return list((store.state.get("agy_usage") or {}).get("samples") or [])
+
+
+def agy_predict(store: Store, content_tokens: int, level: str) -> tuple[int, int]:
+    """(raw, calibrated) guess of a run's tokens. Calibration scales the raw guess by how far past guesses
+    were off (the median over recent runs), which covers agy's own overhead and the files Gemini opens."""
+    guess_level = {"none": "minimal", "max": "xhigh"}.get(level, level)
+    raw = AGY_BASE_TOKENS + content_tokens + expected_output(
+        content_tokens, guess_level if guess_level in OUTPUT_GUESS else "medium", SYNC_OUTPUT_CAP)
+    ratios = sorted(s["work"] / s["predicted"] for s in agy_samples(store)[-20:] if s.get("predicted") and s.get("work"))
+    return raw, (int(raw * ratios[len(ratios) // 2]) if len(ratios) >= AGY_MIN_SAMPLES else raw)
+
+
+def agy_rates(store: Store, family: str) -> dict:
+    """Quota points per token for each window, learned from measured runs: {label: (rate, runs)}. This
+    family's runs are used once there are enough of them, otherwise all runs."""
+    samples = agy_samples(store)
+    rates: dict = {}
+    for label in sorted({label for s in samples for label in (s.get("drops") or {})}):
+        for pool in ([s for s in samples if s.get("family") == family], samples):
+            valid = [(s["work"], s["drops"][label]) for s in pool if label in (s.get("drops") or {}) and s.get("work")]
+            work = sum(w for w, _ in valid)
+            if len(valid) >= AGY_MIN_SAMPLES and work >= AGY_MIN_WORK:
+                rates[label] = (sum(d for _, d in valid) / work, len(valid))
+                break
+    return rates
+
+
+def pct(value: float) -> str:
+    if 0 < value < 0.1:
+        return "<0.1%"
+    return f"{value:.1f}%" if value < 10 else f"{value:.0f}%"
+
+
+def quota_warnings(rows: list[dict] | None) -> list[str]:
+    if QUOTA_WARN is None:
+        return []
+    return [f"your {r['label']} quota is running low: {r['left']:g}% left (resets {local_time(r['reset'])})"
+            for r in rows or [] if 0 < r["left"] < QUOTA_WARN]
+
+
+def agy_settle(store: Store, rows: list[dict] | None) -> None:
+    """`agy usage` can show a run's use a little after the run ends. If the last run ended within
+    AGY_SETTLE_SECONDS and a window has dropped since, add that drop to the last run's measurement. Other
+    use of Antigravity in between would be counted too, which errs toward a higher estimate."""
+    usage = store.state.get("agy_usage") or {}
+    last = usage.pop("last", None)
+    if last is None:
+        return
+    store.dirty = True
+    if not rows or time.time() - float(last.get("at") or 0) > AGY_SETTLE_SECONDS:
+        return
+    sample = next((s for s in usage.get("samples") or [] if s.get("id") == last.get("id")), None)
+    if not sample:
+        return
+    for r in rows:
+        lag = (last.get("after") or {}).get(r["label"], r["left"]) - r["left"]
+        if r["label"] in sample["drops"] and 0 < lag <= AGY_SETTLE_MAX:
+            sample["drops"][r["label"]] += lag
+
+
+def agy_after(store: Store, command: list[str], before: list[dict] | None, family: str, predicted: int,
+              data: dict) -> None:
+    """Show the quota before and after the run, learn from the drop, and warn if a window runs low."""
+    after, _ = agy_quota(command)
+    if not after:
+        return
+    if before:
+        was = {r["label"]: r["left"] for r in before}
+        note("quota after: " + ", ".join(f"{r['label']} {was[r['label']]:g}% → {r['left']:g}%"
+                                         for r in after if r["label"] in was))
+        # A window that went up was reset during the run: no measurement from it.
+        drops = {r["label"]: was[r["label"]] - r["left"] for r in after
+                 if r["label"] in was and r["left"] <= was[r["label"]]}
+        work = agy_work(data.get("usage") or {})
+        if drops and work:
+            usage = store.state.setdefault("agy_usage", {})
+            samples = usage.setdefault("samples", [])
+            sample_id = os.urandom(4).hex()
+            samples.append({"id": sample_id, "on": today(), "family": family, "predicted": predicted, "work": work,
+                            "drops": drops})
+            del samples[:-AGY_KEEP_SAMPLES]
+            usage["last"] = {"at": time.time(), "id": sample_id, "after": {r["label"]: r["left"] for r in after}}
+            store.dirty = True
+            store.save()
+    for warning in quota_warnings(after):
+        note(f"warning: {warning}")
+
+
+def cmd_ask_agy(args: argparse.Namespace, command: list[str]) -> None:
+    store = Store()
+    prompt = read_prompt(args.prompt)
+    for flag, value in (("--max-output", args.max_output), ("--background/--no-background", args.background),
+                        ("--continue-incomplete", args.continue_incomplete or None)):
+        if value is not None:
+            note(f"{flag} applies to the API route only; ignored with agy")
+    if args.cont and not UUID.fullmatch(args.cont):
+        die(f"{args.cont} is an API interaction id; follow it up with --via api")
+
+    items = agy_models(command, store)
+    model_id, family, level = agy_resolve(args.model, args.thinking, items)
+    rows, error = agy_quota(command)
+    agy_settle(store, rows)
+    if rows is None:
+        kind, advice = agy_problem(error)
+        if kind == "auth":
+            store.save()
+            die(f"{advice}\n  agy said: {error}")
+        note(f"could not read the quota ({error or 'no details'}); sending without a quota check")
+    used_up = [r for r in rows or [] if r["left"] <= 0]
+    if used_up:
+        store.save()
+        die(f"your Gemini quota in Antigravity is used up ({used_up[0]['label']} limit; resets "
+            f"{local_time(used_up[0]['reset'])}). Wait for the reset or, only with the user's OK, use the paid API: "
+            f"add --via api.")
+
+    # Gather what Gemini may read. Nothing is written until the safeguards pass.
+    stdin_text = None
+    paths: list[Path] = []
+    for name in args.file:
+        if name == "-":
+            if args.prompt == "-":
+                die("stdin can be the prompt or a file, not both")
+            stdin_text = sys.stdin.read() if stdin_text is None else stdin_text
+            continue
+        path = Path(name).expanduser()
+        if not path.is_file():
+            die(f"not a file: {name}")
+        if not (mimetypes.guess_type(path.name)[0] or "").startswith("image/") and path.stat().st_size > MAX_TEXT_FILE_BYTES:
+            die(f"{name} is over {MAX_TEXT_FILE_BYTES} bytes; send the relevant excerpt instead")
+        if path.resolve() not in paths:
+            paths.append(path.resolve())
+    folders = [str(check_repo_folder(name)) for name in args.repo]
+    earlier = (store.state.get("agy_conversations") or {}).get(args.cont) if args.cont else None
+    earlier_files: list[str] = []
+    if earlier:   # earlier turns' files stay readable; their folders are screened again, as they may have changed
+        earlier_files = [p for p in earlier.get("files") or [] if Path(p).is_file()]
+        folders += [p for p in earlier.get("folders") or [] if p not in folders and Path(p).is_dir()]
+    elif args.cont:
+        note("this conversation wasn't started by this script, so files from earlier turns may be unreadable")
+    blocked: list[str] = []
+    screened = 0
+    for folder in dict.fromkeys(folders):
+        found, count = screen_folder(Path(folder))
+        blocked += found
+        screened += count
+
+    # What the request will likely use of the plan's quota, from what earlier runs used.
+    content = estimate_tokens(prompt + (args.system or "") + (stdin_text or ""))
+    for path in paths:
+        is_image = (mimetypes.guess_type(path.name)[0] or "").startswith("image/")
+        content += 1500 if is_image else estimate_tokens(path.read_text(encoding="utf-8", errors="replace"))
+    raw, predicted = agy_predict(store, content, level)
+    rates = agy_rates(store, family)
+    shares = {label: predicted * rate for label, (rate, _) in rates.items()}
+    reasons = []
+    for r in rows or []:
+        share = shares.get(r["label"])
+        if share is None:
+            continue
+        if share >= r["left"]:
+            reasons.append(f"it may use up your {r['label']} quota (≈ {pct(share)} needed, {r['left']:g}% left; "
+                           f"resets {local_time(r['reset'])})")
+        elif MAX_QUOTA is not None and share > MAX_QUOTA:
+            reasons.append(f"it would use ≈ {pct(share)} of your {r['label']} quota, over the {MAX_QUOTA:g}% "
+                           f"per-request limit")
+    if shares:
+        runs = max(n for _, n in rates.values())
+        estimate = ("≈ " + ", ".join(f"{pct(share)} of the {label} quota" for label, share in shares.items())
+                    + f" (~{predicted:,} tokens; learned from {runs} runs)")
+    else:
+        measured = sum(1 for s in agy_samples(store) if s.get("drops"))
+        estimate = (f"~{predicted:,} tokens; its share of the quota is learned after a few runs "
+                    f"({measured} measured so far)")
+    if folders:
+        estimate += ", plus whatever Gemini opens under --repo"
+
+    spent = f"{args.model} → {model_id}" if args.model.lower() != model_id else model_id
+    scope = f"reads {len(paths) + (stdin_text is not None)} file(s)" + (
+        f" + {', '.join(short_path(Path(f)) for f in folders)} ({screened:,} files screened, {len(blocked)} blocked)"
+        if folders else "")
+    left = quota_text(rows) if rows else "quota left unknown"
+    note(" · ".join(t for t in (f"agy · {spent}", left, f"this request {estimate}", scope, "read-only") if t))
+    for warning in quota_warnings(rows):
+        note(f"warning: {warning}")
+    store.save()
+    summary = f"{estimate}, on {model_id} from your Google AI plan (no API charge); {left}"
+    if not gate(reasons, args.yes, args.estimate, summary):
+        return
+
+    agy_cleanup()
+    # Run files live outside agy's working folder, which stays empty, so no run can see another's files
+    # whatever agy allows in its workspace by default. Only the files named below are readable.
+    run_dir = AGY_RUNS / (time.strftime("%Y%m%d-%H%M%S-") + os.urandom(3).hex())
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    def write(name: str, text: str) -> Path:
+        path = run_dir / name
+        path.write_text(text, encoding="utf-8")
+        return path.resolve()
+
+    files = [str(p) for p in paths]
+    listed = list(files)
+    if stdin_text is not None:
+        is_diff = stdin_text.lstrip().startswith(("diff --git", "--- ", "Index: "))
+        piped = write("stdin.diff" if is_diff else "stdin.txt", stdin_text)
+        files.append(str(piped))
+        listed.append(f"{piped} (piped in on stdin)")
+    files += [p for p in earlier_files if p not in files]
+
+    text = agy_prompt(prompt, args.system, listed, folders)
+    prompt_arg = text
+    # On Windows the question always goes in a file: a .cmd wrapper around agy would cut a multi-line argument.
+    if len(text) > AGY_INLINE_LIMIT or sys.platform == "win32":
+        request = write("request.md", text)
+        files.append(str(request))
+        prompt_arg = f"Your full instructions are in {request}. Read that file in full and follow it."
+    settings_path = run_dir / "settings.json"     # not readable by Gemini: only the files listed are
+    settings_path.write_text(json.dumps({"agentMode": "", "permissions": {
+        "allow": [f"read_file({p})" for p in files + folders],
+        "deny": AGY_DENY + [f"read_file({p})" for p in blocked],
+    }}, indent=1), encoding="utf-8")
+    AGY_WORKSPACE.mkdir(parents=True, exist_ok=True)
+
+    argv = [f"--print={prompt_arg}", "--model", model_id, "--settings", str(settings_path.resolve()), "--output-format", "json",
+            "--print-timeout", f"{max(1, int(args.timeout))}s", "--disable-slash-commands"]
+    if args.cont:
+        argv += ["--conversation", args.cont]
+    try:
+        proc = run_agy(command, argv, args.timeout + 60, cwd=AGY_WORKSPACE)
+    except subprocess.TimeoutExpired:
+        die(f"agy gave no answer within {args.timeout:.0f}s. Ask again with a longer --timeout, or send less.")
+    except KeyboardInterrupt:
+        note("stopped; agy was interrupted and nothing came back")
+        sys.exit(130)
+
+    data = agy_json(proc.stdout)
+    if args.raw:
+        print(json.dumps(data, indent=2) if data else proc.stdout, file=sys.stderr)
+    errors = [line.strip() for line in proc.stderr.splitlines() if line.strip()]
+    denied = [line for line in errors if re.search(r"permission|denied", line, re.I)]
+    answer = str(data.get("response") or "").strip()
+    status = str(data.get("status") or ("SUCCESS" if proc.returncode == 0 else "FAILED"))
+    if data.get("conversation_id"):
+        conversations = store.state.setdefault("agy_conversations", {})
+        conversations[data["conversation_id"]] = {"files": files, "folders": folders, "on": today()}
+        for old in sorted(conversations, key=lambda k: conversations[k].get("on", ""))[:-200]:
+            del conversations[old]
+        store.dirty = True
+        store.save()
+    if answer:
+        print(answer)
+    agy_report(data, model_id)
+    agy_after(store, command, rows, family, raw, data)
+    for line in denied:
+        note(f"Gemini tried a blocked action: {line[:300]}")
+    if answer and proc.returncode == 0 and status.upper() == "SUCCESS":
+        return
+    if not answer and any("auto-denied" in line for line in errors):
+        die("no answer: Gemini tried to open something it wasn't given, and headless agy stops when that "
+            f"happens ({denied[0][:300]}). Pass the file it needs with -f, or let it read a folder with "
+            "--repo DIR, then ask again.")
+    detail = "\n  ".join(errors[-6:]) or proc.stdout.strip()[-800:] or "no details"
+    kind, advice = agy_problem(detail)
+    die(f"agy did not finish (status {status}, exit {proc.returncode}): {detail}" + (f"\n  {advice}" if kind else ""))
+
+
+def agy_version(command: list[str]) -> tuple[bool, str]:
+    """(runs, version or error). Never dies, so doctor can finish its report."""
+    try:
+        proc = subprocess.run(command + ["--version"], capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", stdin=subprocess.DEVNULL, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as err:
+        return False, f"could not run it: {err}"
+    if proc.returncode == 0 and proc.stdout.strip():
+        return True, proc.stdout.strip().splitlines()[0]
+    return True, "version unknown"
+
+
+def print_agy_models(command: list[str], store: Store, show_all: bool, refresh: bool) -> None:
+    items = agy_models(command, store, refresh=refresh)
+    if show_all:
+        print("Through agy (every model it offers you; this skill uses the Gemini ones):")
+        for model_id in sorted(items):
+            print(f"  {model_id:<40} {items[model_id]}")
+        print()
+        return
+    print(f"Through agy: your Google AI plan's quota, no API charge (default {DEFAULT_TEXT_MODEL})")
+    families = agy_families(items)
+    for family in sorted(families, key=family_sort):
+        levels = level_order(families[family]["levels"])
+        default = agy_default_level(levels)
+        sample = families[family]["levels"][default].rsplit("-", 1)[0]
+        print(f"  {family:<9} {sample:<30} " + ", ".join(lvl + ("*" if lvl == default else "") for lvl in levels))
+    rows, _ = agy_quota(command)
+    if rows:
+        print(f"  {quota_text(rows)}")
+    print("* = the level used when none is given.\n")
+
+
+def cmd_check_agy(args: argparse.Namespace, command: list[str]) -> None:
+    store = Store()
+    spec = args.spec or DEFAULT_TEXT_MODEL
+    items = agy_models(command, store, refresh=args.refresh)
+    model_id, family, level = agy_resolve(spec, None, items)
+    levels = level_order((agy_families(items).get(family) or {}).get("levels") or [])
+    rows = [
+        ("request", f"{spec} → {model_id}"),
+        ("route", "agy (Antigravity CLI) on your Google AI plan's quota, no API charge"),
+        ("available", "yes, in agy's model list"),
+        ("effort", level or "set by the model ID"),
+    ]
+    if levels:
+        default = agy_default_level(levels)
+        rows.append(("levels", ", ".join(lvl + ("*" if lvl == default else "") for lvl in levels) + "  (* = default)"))
+    quota, error = agy_quota(command)
+    if quota:
+        rows.append(("quota", quota_text(quota) + " · resets " + ", ".join(
+            f"{r['label']} {local_time(r['reset'])}" for r in quota if r["reset"])))
+    elif quota is None:
+        rows.append(("quota", f"unknown: {error or 'no details'}"))
+    if args.probe:
+        rows.append(("probe", "not needed with agy: its model list names every level it offers"))
+    for label, value in rows:
+        print(f"{label:<10} {value}")
+    store.save()
+
+
 # ---------------------------------------------------------------- commands
 
 def cmd_ask(args: argparse.Namespace) -> None:
+    route, command = pick_route(args.via, args.cont)
+    if route == "agy":
+        cmd_ask_agy(args, command)
+        return
+    if args.repo:
+        die("--repo works on the agy route only; on the API, pass the files the question needs with -f")
     store = Store()
     prompt = read_prompt(args.prompt)
     context: list[str] = []
@@ -939,11 +1772,18 @@ def cmd_ask(args: argparse.Namespace) -> None:
             f"~{tokens_in:,} input tokens at {effort} effort: thinking counts toward the {cap:,}-token output cap "
             f"and may use all of it before any answer. Split the input, lower the effort (-t medium), or allow "
             f"more output (--max-output {min(2 * cap, LONG_DECODE_CAP - tokens_in)}, which costs more)")
-    note(f"{line} · {estimate}" + (" · background" if background else ""))
+    cost = expected_cost(tokens_in, guess, price)
+    month, over_budget, budget_warning = budget_status(store, cost)
+    if budget_warning:
+        warnings.append(budget_warning)
+    note(f"{line} · {estimate} · {month}" + (" · background" if background else ""))
     for warning in warnings:
         note(f"warning: {warning}")
-    if stop and not args.yes:
-        die(stop)
+    summary = (f"≈ {money(cost)} on {model_id}, billed to the API key" if cost is not None
+               else f"~{tokens_in:,} input tokens on {model_id}, price unknown") + f"; {month}"
+    if not gate([r for r in (stop, over_budget) if r], args.yes, args.estimate, summary):
+        store.save()
+        return
 
     body: dict = {
         "model": model_id,
@@ -977,7 +1817,7 @@ def cmd_ask(args: argparse.Namespace) -> None:
 
     if args.raw:
         print(json.dumps(redact(resp), indent=2), file=sys.stderr)
-    if deliver(resp, price, cap, final=not args.continue_incomplete):
+    if deliver(resp, price, cap, final=not args.continue_incomplete, store=store):
         return
     # The answer was cut off and the user asked to carry on: one more hop, with more room.
     note("the answer was cut off at the output cap; resuming it (--continue-incomplete)")
@@ -988,10 +1828,17 @@ def cmd_ask(args: argparse.Namespace) -> None:
         die(str(err))
     if args.raw:
         print(json.dumps(redact(resp), indent=2), file=sys.stderr)
-    deliver(resp, price, cap)
+    deliver(resp, price, cap, store=store)
+
+
+def no_agy_id(iid: str) -> None:
+    if UUID.fullmatch(iid):
+        die(f"{iid} is an agy conversation id; agy answers in one go, so there is nothing to fetch or resume. "
+            "Ask a follow-up with: gemini.py ask \"...\" -c ID")
 
 
 def cmd_fetch(args: argparse.Namespace) -> None:
+    no_agy_id(args.interaction_id)
     store = Store()
     try:
         resp = get_interaction(args.interaction_id)
@@ -1008,10 +1855,11 @@ def cmd_fetch(args: argparse.Namespace) -> None:
     images = [b for b in output_blocks(resp) if b["type"] == "image"]
     if images:
         note(f"this interaction holds {len(images)} image(s); --raw shows the response")
-    deliver(resp, current_price(store, model_id), used_cap(store, resp))
+    deliver(resp, current_price(store, model_id), used_cap(store, resp), store=store)
 
 
 def cmd_resume(args: argparse.Namespace) -> None:
+    no_agy_id(args.interaction_id)
     store = Store()
     try:
         resp = get_interaction(args.interaction_id)
@@ -1029,7 +1877,7 @@ def cmd_resume(args: argparse.Namespace) -> None:
         die(str(err))
     if args.raw:
         print(json.dumps(redact(new), indent=2), file=sys.stderr)
-    deliver(new, price, cap)
+    deliver(new, price, cap, store=store)
 
 
 def cmd_image(args: argparse.Namespace) -> None:
@@ -1037,13 +1885,24 @@ def cmd_image(args: argparse.Namespace) -> None:
     prompt = read_prompt(args.prompt)
     refs = [image_part(Path(p).expanduser()) for p in args.input]
     model_id, _, price, warnings, line = preflight(store, args.model, "image", None)
-    if price and "per_image" in price and price["per_image"] > MAX_COST and not args.yes:
-        die(f"{model_id} costs about ${price['per_image']:g} per image. Confirm with the user, then rerun with --yes.")
-    note(line)
+    cost = price.get("per_image") if price else None
+    reasons = [f"{model_id} costs about ${cost:g} per image, over the ${MAX_COST:.2f} guard"] \
+        if cost is not None and cost > MAX_COST else []
+    month, over_budget, budget_warning = budget_status(store, cost)
+    if over_budget:
+        reasons.append(over_budget)
+    if budget_warning:
+        warnings.append(budget_warning)
+    note(f"{line} · {month}")
     if args.size and args.size.upper() not in ("512", "1K"):
         warnings.append(f"the catalog price is for 1K images; {args.size} costs more")
     for warning in warnings:
         note(f"warning: {warning}")
+    summary = (f"≈ {money(cost)} per image on {model_id}" if cost is not None else f"price unknown on {model_id}") \
+        + f", billed to the API key; {month}"
+    if not gate(reasons, args.yes, args.estimate, summary):
+        store.save()
+        return
 
     body: dict = {
         "model": model_id,
@@ -1085,14 +1944,24 @@ def cmd_image(args: argparse.Namespace) -> None:
     for text in notes:
         note(f"model said: {text}")
     tail = [usage_text(resp.get("usage"))]
-    if price and "per_image" in price:
-        tail.append(f"cost ≈ {money(price['per_image'] * len(images))}")
+    if cost is not None:
+        record_spend(store, cost * len(images), resp.get("id"))
+        tail.append(f"cost ≈ {money(cost * len(images))}")
+    month, _, budget_warning = budget_status(store, None)
+    tail.append(month)
     if resp.get("id"):
         tail.append(f"interaction_id={resp['id']}")
     note(" · ".join(t for t in tail if t))
+    if budget_warning:
+        note(f"warning: {budget_warning}")
 
 
 def cmd_check(args: argparse.Namespace) -> None:
+    if not args.image:
+        route, command = pick_route(args.via)
+        if route == "agy":
+            cmd_check_agy(args, command)
+            return
     store = Store()
     kind = "image" if args.image else "text"
     spec = args.spec or (DEFAULT_IMAGE_MODEL if args.image else DEFAULT_TEXT_MODEL)
@@ -1154,6 +2023,17 @@ def cmd_check(args: argparse.Namespace) -> None:
 
 def cmd_models(args: argparse.Namespace) -> None:
     store = Store()
+    route, command = pick_route(args.via)
+    if route == "agy":
+        print_agy_models(command, store, args.all, args.refresh)
+        if (args.via or VIA) == "agy":
+            store.save()
+            return
+        if not find_api_key()[0]:
+            print("The API route (images, --via api) needs an API key; none is set, so its models aren't listed.")
+            store.save()
+            return
+        print("Through the Gemini API: billed to your key; images always go this way")
     live = live_models(store, refresh=args.refresh)
     if args.all:
         if live is None:
@@ -1211,24 +2091,57 @@ def cmd_doctor(args: argparse.Namespace) -> None:
     else:
         key_text = "MISSING: set GEMINI_API_KEY" + (f", or run: {KEY_SETUP[platform]}" if platform in KEY_SETUP else "")
     age = days_since(store.catalog.get("verified_on"))
+    command = agy_command()
+    agy_runs, agy_text = agy_version(command) if command else (False, "")
+    if VIA == "api":
+        route_text = "api"
+    elif VIA == "agy":
+        route_text = "agy" + ("" if command else " (NOT FOUND: install agy or change the route)")
+    else:
+        route_text = f"{VIA} → " + ("agy for questions, the API for images" if command else "API (agy not found)")
     rows = [
         ("version", f"gemini.py {__version__} · Python {sys.version.split()[0]} · {sys.platform}"),
         ("script", short_path(Path(__file__).resolve())),
+        ("route", route_text),
+        ("agy", f"{short_path(Path(command[-1]))} · {agy_text}" if command else
+                "not found (optional: the Antigravity CLI asks Gemini on your Google AI plan's quota)"),
         ("api key", key_text),
         ("config", short_path(CONFIG_PATH) + ("" if CONFIG_PATH.exists() else " (not created; built-in defaults)")),
-        ("defaults", f"text {DEFAULT_TEXT_MODEL} · image {DEFAULT_IMAGE_MODEL} · cost guard ${MAX_COST:.2f}"),
+        ("defaults", f"text {DEFAULT_TEXT_MODEL} · image {DEFAULT_IMAGE_MODEL}"),
+        ("limits", f"API ${MAX_COST:.2f} a request"
+                   + (f", ${MONTHLY_BUDGET:g} a month" if MONTHLY_BUDGET is not None else ", no monthly budget")
+                   + (f" · agy {MAX_QUOTA:g}% of a quota window a request" if MAX_QUOTA is not None else " · agy: no per-request limit")
+                   + (f", warn under {QUOTA_WARN:g}% left" if QUOTA_WARN is not None else "")
+                   + f" · confirm {CONFIRM}"),
+        ("spend", budget_status(store, None)[0] + " on the API (as tallied by this script) · agy quota estimate: "
+                  + (f"learned from {sum(1 for s in agy_samples(store) if s.get('drops'))} measured runs"
+                     if agy_rates(store, "") else
+                     f"not learned yet ({sum(1 for s in agy_samples(store) if s.get('drops'))} runs measured)")),
         ("catalog", f"{short_path(store.catalog_path)} · checked {store.catalog.get('verified_on', 'never')}"
                     + (f" ({age} days ago)" if age is not None else "")),
         ("state", short_path(STATE_PATH)),
     ]
     for label, value in rows:
         print(f"{label:<10} {value}")
-    if not key:
-        sys.exit(1)
-    live = live_models(store, refresh=True)
-    print(f"{'api':<10} " + (f"reachable · {len(live)} models available to your key" if live else "model list unavailable (see above)"))
+    agy_ok = False
+    if command and agy_runs:
+        quota, error = agy_quota(command)
+        if quota is not None:
+            agy_ok = True
+            print(f"{'agy quota':<10} " + (quota_text(quota) if quota else "signed in; no Gemini rows in `agy usage`"))
+        else:
+            kind, advice = agy_problem(error)
+            print(f"{'agy quota':<10} unavailable: {error or 'no details'}" + (f"\n{'':<10} {advice}" if kind else ""))
+    live = None
+    if key:
+        live = live_models(store, refresh=True)
+        print(f"{'api':<10} " + (f"reachable · {len(live)} models available to your key" if live else "model list unavailable (see above)"))
+    elif agy_ok and VIA != "api":
+        print(f"{'api':<10} no key: needed only for images and --via api")
     store.save()
-    sys.exit(0 if live else 1)
+    # Healthy means the configured route for questions works.
+    healthy = {"agy": agy_ok, "api": bool(live)}.get(VIA, agy_ok or bool(live))
+    sys.exit(0 if healthy else 1)
 
 
 def cmd_catalog(args: argparse.Namespace) -> None:
@@ -1257,7 +2170,8 @@ def main() -> None:
             pass
     parser = argparse.ArgumentParser(
         prog="gemini.py",
-        description="Ask Gemini, or generate and edit images, through the Gemini API.",
+        description="Ask Gemini through the Antigravity CLI (agy) or the Gemini API, or generate and edit images "
+                    "through the Gemini API.",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1273,8 +2187,11 @@ def main() -> None:
                           f"optionally with an effort suffix such as neon-high; default {DEFAULT_TEXT_MODEL}")
     ask.add_argument("-s", "--system", help="system instruction")
     ask.add_argument("-t", "--thinking", help="effort level, e.g. low, medium, high, xhigh (overrides a -m suffix)")
-    ask.add_argument("-c", "--continue", dest="cont", metavar="INTERACTION_ID",
-                     help="continue an earlier conversation (id is printed on stderr)")
+    ask.add_argument("-c", "--continue", dest="cont", metavar="ID",
+                     help="continue an earlier conversation (the interaction_id or conversation_id printed on stderr)")
+    ask.add_argument("--repo", action="append", default=[], metavar="DIR",
+                     help="agy route: also let Gemini open other files under DIR, read-only; secret-looking files, "
+                          "dependencies and .git stay blocked")
     ask.add_argument("--max-output", type=int, metavar="N",
                      help=f"most output tokens, thinking included (default {SYNC_OUTPUT_CAP:,}); above that runs in the background")
     ask.add_argument("--background", dest="background", action="store_true", default=None,
@@ -1310,7 +2227,11 @@ def main() -> None:
     image.set_defaults(handler=cmd_image)
 
     for p in (ask, image):
-        p.add_argument("--yes", action="store_true", help="the user approved a request over the cost guard")
+        p.add_argument("--yes", action="store_true",
+                       help="the user approved this request (over a limit, or with confirm set to always)")
+        p.add_argument("--estimate", action="store_true",
+                       help="send nothing: print what the request would cost (API) or use of the plan's quota (agy), "
+                            "and whether it needs the user's OK")
     for p in (ask, image, fetch, resume):
         p.add_argument("--timeout", type=float, default=1800,
                        help="seconds to wait for the answer (default 1800; a background run carries on after it)")
@@ -1327,6 +2248,11 @@ def main() -> None:
     models.add_argument("--all", action="store_true", help="every model ID in Google's live list")
     models.add_argument("--refresh", action="store_true", help="refetch the live model list first")
     models.set_defaults(handler=cmd_models)
+
+    for p in (ask, check, models):
+        p.add_argument("--via", choices=["auto", "agy", "api"],
+                       help=f"agy: the Antigravity CLI, on your Google AI plan's quota; api: the Gemini API, billed to "
+                            f"your key; auto: agy if it is installed (default {VIA})")
 
     doctor = sub.add_parser("doctor", help="check the setup: key, config, catalog and API access")
     doctor.set_defaults(handler=cmd_doctor)

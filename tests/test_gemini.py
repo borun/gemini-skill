@@ -14,6 +14,7 @@ import datetime as dt
 import http.server
 import json
 import os
+import re
 import shutil
 import socket
 import struct
@@ -28,6 +29,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "skills" / "gemini" / "scripts" / "gemini.py"
 BUNDLED_CATALOG = ROOT / "skills" / "gemini" / "catalog.json"
+FAKE_AGY = Path(__file__).resolve().parent / "fake_agy.py"
 KEY = "dummy-local-test"
 MODELS = [
     "gemini-4-carbon", "gemini-4-neon", "gemini-4-argon", "gemini-4-hydrogen",
@@ -197,6 +199,7 @@ class GeminiScriptTest(unittest.TestCase):
             "GEMINI_API_KEY": KEY,
             "GEMINI_USE_KEYCHAIN": "0",
             "GEMINI_POLL_SECONDS": "0.05",
+            "GEMINI_AGY": "none",          # a real agy on the machine must not answer; the agy tests use a fake
             "XDG_CONFIG_HOME": str(self.tmp / "config"),
             "XDG_CACHE_HOME": str(self.tmp / "cache"),
         })
@@ -482,6 +485,414 @@ class GeminiScriptTest(unittest.TestCase):
         blocked = self.run_script("ask", "x", "-f", "big.txt", "-m", "neon", env={"GEMINI_MAX_INPUT_COST": "0.01"})
         self.assertEqual(blocked.returncode, 1)
         self.assertIn("$0.01 guard", blocked.stderr)
+
+    # -- the agy route (a fake Antigravity CLI) ------------------------------
+
+    def agy(self, *args: str, stdin: str | None = None, env: dict | None = None):
+        return self.run_script(*args, stdin=stdin, env={
+            "GEMINI_AGY": str(FAKE_AGY), "FAKE_AGY_LOG": str(self.tmp / "agy-log.jsonl"), **(env or {})})
+
+    def agy_calls(self, everything: bool = False) -> list[dict]:
+        log = self.tmp / "agy-log.jsonl"
+        calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
+        return calls if everything else [c for c in calls if any(a.startswith("--print=") for a in c["args"])]
+
+    @staticmethod
+    def prompt_of(call: dict) -> str:
+        return next(a for a in call["args"] if a.startswith("--print="))
+
+    def test_agy_is_used_when_installed_and_runs_read_only(self):
+        source = self.tmp / "app.py"
+        source.write_text("print('hi')\n")
+        result = self.agy("ask", "Review this", "-f", "app.py", "-m", "neon")
+        self.assertOk(result)
+        self.assertIn("agy answer from gemini-4-neon-high", result.stdout)     # neon defaults to high
+        self.assertIn("quota left: weekly 100%, 5-hour 100%", result.stderr)
+        self.assertIn("no API charge", result.stderr)
+        self.assertRegex(result.stderr, r"conversation_id=[0-9a-f-]{36}")
+        self.assertEqual(FakeGemini.requests, [])                              # nothing went to the paid API
+        (call,) = self.agy_calls()
+        settings = call["settings"]
+        self.assertEqual(settings["agentMode"], "")                            # not the headless auto mode
+        for rule in ("write_file(*)", "command(*)", "unsandboxed(*)", "read_url(*)", "execute_url(*)", "mcp(*)"):
+            self.assertIn(rule, settings["permissions"]["deny"])
+        self.assertEqual(settings["permissions"]["allow"], [f"read_file({source.resolve()})"])
+        self.assertIn(str(source.resolve()), self.prompt_of(call))
+        self.assertIn("Review this", self.prompt_of(call))
+        self.assertIn("--disable-slash-commands", call["args"])
+        self.assertNotIn("--dangerously-skip-permissions", call["args"])
+        self.assertEqual(Path(call["cwd"]).resolve(), (self.tmp / "cache" / "gemini-skill" / "agy" / "workspace").resolve())
+
+    @unittest.skipIf(sys.platform == "win32", "a script named agy on PATH needs a .cmd wrapper on Windows")
+    def test_agy_is_found_on_path(self):
+        bin_dir = self.tmp / "bin"
+        bin_dir.mkdir()
+        launcher = bin_dir / "agy"
+        launcher.write_text(f"#!/bin/sh\nexec '{sys.executable}' '{FAKE_AGY}' \"$@\"\n")
+        launcher.chmod(0o755)
+        env = {k: v for k, v in self.env.items() if k != "GEMINI_AGY"}
+        env.update({"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                    "FAKE_AGY_LOG": str(self.tmp / "agy-log.jsonl")})
+        result = subprocess.run([sys.executable, str(SCRIPT), "ask", "hi"], capture_output=True, text=True,
+                                encoding="utf-8", cwd=self.tmp, env=env)
+        self.assertOk(result)
+        self.assertIn("agy answer from gemini-4-hydrogen-high", result.stdout)
+        self.assertEqual(FakeGemini.requests, [])
+
+    def test_agy_none_turns_the_route_off(self):
+        result = self.run_script("ask", "hi", env={"GEMINI_AGY": "none"})
+        self.assertOk(result)
+        self.assertIn("answer from gemini-4-hydrogen at default", result.stdout)
+        self.assertNotIn("doesn't exist", result.stderr)
+
+    def test_agy_stdin_goes_to_a_readable_file(self):
+        diff = "diff --git a/x.py b/x.py\n+new line\n"
+        self.assertOk(self.agy("ask", "Review this diff", "-f", "-", stdin=diff))
+        (call,) = self.agy_calls()
+        (rule,) = call["settings"]["permissions"]["allow"]
+        path = Path(rule[len("read_file("):-1])
+        self.assertEqual(path.name, "stdin.diff")
+        self.assertEqual(path.read_text(encoding="utf-8"), diff)
+        self.assertIn("piped in on stdin", self.prompt_of(call))
+
+    def test_via_api_skips_agy(self):
+        result = self.agy("ask", "hi", "--via", "api")
+        self.assertOk(result)
+        self.assertIn("answer from gemini-4-hydrogen", result.stdout)
+        self.assertEqual(self.agy_calls(everything=True), [])
+
+    def test_agy_models_and_effort_are_checked_before_sending(self):
+        self.assertIn("gemini-4-carbon-medium", self.agy("ask", "x", "-m", "carbon", "-t", "medium").stdout)
+        xhigh = self.agy("ask", "x", "-m", "carbon-xhigh")
+        self.assertEqual(xhigh.returncode, 1)
+        self.assertIn("Nearest: high", xhigh.stderr)
+        flash = self.agy("ask", "x", "-m", "flash")
+        self.assertEqual(flash.returncode, 1)
+        self.assertIn("--via api", flash.stderr)
+        claude = self.agy("ask", "x", "-m", "claude-opus-5-5-high")
+        self.assertEqual(claude.returncode, 1)
+        self.assertIn("isn't a Gemini model", claude.stderr)
+        self.assertIn("neon-high", self.agy("ask", "x", "-m", "noen-high").stderr)
+        self.assertEqual(len(self.agy_calls()), 1)                             # only the carbon-medium question
+        self.assertEqual(FakeGemini.requests, [])
+
+    def test_agy_used_up_quota_stops_before_sending(self):
+        result = self.agy("ask", "x", env={"FAKE_AGY_QUOTA": "0"})
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("quota in Antigravity is used up", result.stderr)
+        self.assertIn("--via api", result.stderr)
+        self.assertEqual(self.agy_calls(), [])
+        self.assertEqual(FakeGemini.requests, [])
+
+    def test_agy_failure_never_falls_back_to_the_paid_api(self):
+        result = self.agy("ask", "AGY_QUOTA_HIT")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("usage limit", result.stderr)
+        self.assertIn("only with the user's OK", result.stderr)
+        self.assertEqual(FakeGemini.requests, [])
+
+    def test_agy_signed_out_explains_login(self):
+        result = self.agy("ask", "x", env={"FAKE_AGY_SIGNED_OUT": "1"})
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("agy login", result.stderr)
+        self.assertEqual(self.agy_calls(), [])
+
+    def test_agy_blocked_read_is_explained(self):
+        result = self.agy("ask", "AGY_OUTSIDE_READ")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Gemini tried to open something it wasn't given", result.stderr)
+        self.assertIn("--repo", result.stderr)
+
+    def test_agy_notice_before_the_json_is_skipped(self):
+        result = self.agy("ask", "AGY_NOTICE")
+        self.assertOk(result)
+        self.assertIn("agy answer from", result.stdout)
+
+    def test_agy_soft_denied_action_is_reported(self):
+        result = self.agy("ask", "AGY_SHELL")
+        self.assertOk(result)
+        self.assertIn("Gemini tried a blocked action", result.stderr)
+
+    def test_agy_repo_blocks_secrets_dependencies_and_git(self):
+        repo = self.tmp / "proj"
+        for folder in ("src", ".git", "node_modules/pkg", "deploy/.ssh"):
+            (repo / folder).mkdir(parents=True)
+        for name, text in (("src/app.py", "x = 1\n"), (".env", "TOKEN=1\n"), ("src/server.pem", "k"),
+                           (".env.example", "TOKEN=\n"), ("deploy/.ssh/id_ed25519", "k")):
+            (repo / name).write_text(text)
+        result = self.agy("ask", "Review", "--repo", str(repo))
+        self.assertOk(result)
+        (call,) = self.agy_calls()
+        allow, deny = call["settings"]["permissions"]["allow"], call["settings"]["permissions"]["deny"]
+        root = repo.resolve()
+        self.assertEqual(allow, [f"read_file({root})"])
+        for blocked in (root / ".env", root / "src" / "server.pem", root / ".git", root / "node_modules",
+                        root / "deploy" / ".ssh"):
+            self.assertIn(f"read_file({blocked})", deny)
+        self.assertNotIn(f"read_file({root / '.env.example'})", deny)
+        self.assertIn("You may also open other files under", self.prompt_of(call))
+        self.assertIn("5 blocked", result.stderr)
+
+    def test_agy_repo_refuses_the_home_folder_and_above(self):
+        for folder in (Path.home(), Path.home().parent):
+            result = self.agy("ask", "x", "--repo", str(folder))
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("too broad", result.stderr)
+        self.assertEqual(self.agy_calls(), [])
+
+    def test_agy_repo_refuses_secret_folders(self):
+        keys = self.tmp / ".ssh" / "keys"
+        keys.mkdir(parents=True)
+        result = self.agy("ask", "x", "--repo", str(keys))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("inside .ssh", result.stderr)
+
+    @unittest.skipIf(sys.platform == "win32", "symlinks need extra rights on Windows")
+    def test_agy_repo_blocks_symlinks_and_any_case_of_skipped_folders(self):
+        repo = self.tmp / "proj"
+        (repo / ".Git").mkdir(parents=True)
+        outside = self.tmp / "secret.txt"
+        outside.write_text("k")
+        (repo / "notes.txt").symlink_to(outside)
+        (repo / "linked").symlink_to(self.tmp, target_is_directory=True)
+        self.assertOk(self.agy("ask", "x", "--repo", str(repo)))
+        deny = self.agy_calls()[0]["settings"]["permissions"]["deny"]
+        root = repo.resolve()
+        for blocked in (root / "notes.txt", root / "linked", root / ".Git"):
+            self.assertIn(f"read_file({blocked})", deny)
+
+    def test_agy_repo_refuses_unsafe_rule_characters_in_a_blocked_path(self):
+        route = self.tmp / "proj" / "app" / "[id]"
+        route.mkdir(parents=True)
+        (route / ".env").write_text("TOKEN=1\n")
+        result = self.agy("ask", "x", "--repo", str(self.tmp / "proj"))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("can't safely block", result.stderr)
+        self.assertEqual(self.agy_calls(), [])
+
+    def test_agy_follow_up_screens_the_repo_again(self):
+        repo = self.tmp / "proj"
+        repo.mkdir()
+        (repo / "app.py").write_text("x = 1\n")
+        first = self.agy("ask", "Review", "--repo", str(repo))
+        self.assertOk(first)
+        (repo / ".env").write_text("TOKEN=1\n")                  # a secret appears after the first turn
+        cid = re.search(r"conversation_id=(\S+)", first.stderr).group(1)
+        self.assertOk(self.agy("ask", "More", "-c", cid))
+        perms = self.agy_calls()[-1]["settings"]["permissions"]
+        self.assertIn(f"read_file({repo.resolve()})", perms["allow"])
+        self.assertIn(f"read_file({repo.resolve() / '.env'})", perms["deny"])
+
+    def test_agy_version_pin_and_nearest_level(self):
+        pinned = self.agy("ask", "x", "-m", "gemini-3-neon-high")
+        self.assertEqual(pinned.returncode, 1)
+        self.assertIn("doesn't offer version 3 of neon", pinned.stderr)
+        self.assertIn("gemini-4-neon-low", self.agy("ask", "x", "-m", "gemini-4-neon", "-t", "low").stdout)
+        below = self.agy("ask", "x", "-m", "neon-minimal")
+        self.assertEqual(below.returncode, 1)
+        self.assertIn("Nearest: low", below.stderr)
+
+    def test_agy_conversation_never_goes_to_the_api(self):
+        cid = "6bc74ab1-a07c-44c6-9785-d383ffc17f50"
+        forced = self.agy("ask", "more", "-c", cid, "--via", "api")
+        self.assertEqual(forced.returncode, 1)
+        self.assertIn("is an agy conversation", forced.stderr)
+        missing = self.run_script("ask", "more", "-c", cid)        # GEMINI_AGY=none: agy unavailable
+        self.assertEqual(missing.returncode, 1)
+        self.assertIn("agy isn't available", missing.stderr)
+        self.assertEqual(FakeGemini.requests, [])
+
+    @unittest.skipIf(sys.platform == "win32", "relative paths across drives")
+    def test_agy_relative_path_works_from_another_folder(self):
+        relative = os.path.relpath(FAKE_AGY, self.tmp.resolve())    # macOS: /var is a link to /private/var
+        result = self.agy("ask", "x", env={"GEMINI_AGY": relative})
+        self.assertOk(result)
+        self.assertIn("agy answer from", result.stdout)
+
+    def test_agy_working_folder_stays_empty(self):
+        self.assertOk(self.agy("ask", "Review", "-f", "-", stdin="diff --git a/x b/x\n"))
+        workspace = self.tmp / "cache" / "gemini-skill" / "agy" / "workspace"
+        self.assertEqual(list(workspace.iterdir()), [])
+
+    # -- usage safeguards ------------------------------------------------------
+
+    def learn_quota(self, runs: int = 3) -> dict:
+        """Run agy `runs` times; each run uses ~100k tokens and 2 points of the 5-hour window (1 weekly)."""
+        env = {"FAKE_AGY_STATE": str(self.tmp / "quota.json"), "FAKE_AGY_DROP": "2", "FAKE_AGY_INPUT": "100000"}
+        for _ in range(runs):
+            self.assertOk(self.agy("ask", "x", env=env))
+        return env
+
+    def state(self) -> dict:
+        return json.loads((self.tmp / "cache" / "gemini-skill" / "state.json").read_text(encoding="utf-8"))
+
+    def test_agy_quota_use_is_measured_learned_and_estimated(self):
+        env = {"FAKE_AGY_STATE": str(self.tmp / "quota.json"), "FAKE_AGY_DROP": "2", "FAKE_AGY_INPUT": "100000"}
+        first = self.agy("ask", "x", env=env)
+        self.assertOk(first)
+        self.assertIn("learned after a few runs (0 measured so far)", first.stderr)
+        self.assertIn("quota after: weekly 100% → 99%, 5-hour 100% → 98%", first.stderr)
+        self.learn_quota(runs=2)
+        estimate = self.agy("ask", "x", "--estimate", env=env)
+        self.assertOk(estimate)
+        self.assertIn("≈ 2.0% of the 5-hour quota", estimate.stdout)
+        self.assertIn("1.0% of the weekly quota", estimate.stdout)
+        self.assertIn("within the limits: OK to send", estimate.stdout)
+        self.assertEqual(len(self.agy_calls()), 3)                 # the estimate sent nothing
+        self.assertEqual(FakeGemini.requests, [])
+
+    def test_agy_late_reported_quota_use_is_credited_to_the_run(self):
+        env = {"FAKE_AGY_STATE": str(self.tmp / "quota.json"), "FAKE_AGY_DROP": "2", "FAKE_AGY_INPUT": "100000",
+               "FAKE_AGY_LAG": "1"}
+        first = self.agy("ask", "x", env=env)
+        self.assertIn("quota after: weekly 100% → 100%, 5-hour 100% → 100%", first.stderr)   # not reported yet
+        self.assertOk(self.agy("ask", "x", env=env))                     # its quota read shows the drop
+        samples = self.state()["agy_usage"]["samples"]
+        self.assertEqual(samples[0]["drops"], {"5-hour": 2.0, "weekly": 1.0})
+
+    def test_agy_per_request_limit_needs_the_users_ok(self):
+        env = self.learn_quota()
+        stopped = self.agy("ask", "x", env={**env, "GEMINI_MAX_QUOTA": "1"})
+        self.assertEqual(stopped.returncode, 1)
+        self.assertIn("over the 1% per-request limit", stopped.stderr)
+        self.assertIn("rerun with --yes", stopped.stderr)
+        self.assertEqual(len(self.agy_calls()), 3)
+        self.assertOk(self.agy("ask", "x", "--yes", env={**env, "GEMINI_MAX_QUOTA": "1"}))
+
+    def test_agy_request_that_may_use_up_the_quota_waits(self):
+        env = self.learn_quota()
+        (self.tmp / "quota.json").write_text("[1.5, 40]")          # 1.5% of the 5-hour window left
+        stopped = self.agy("ask", "x", env=env)
+        self.assertEqual(stopped.returncode, 1)
+        self.assertIn("may use up your 5-hour quota", stopped.stderr)
+        self.assertIn("running low: 1.5% left", stopped.stderr)
+        self.assertEqual(len(self.agy_calls()), 3)
+
+    def test_agy_low_quota_warns_before_and_after(self):
+        result = self.agy("ask", "x", env={"FAKE_AGY_QUOTA": "15"})
+        self.assertOk(result)
+        self.assertEqual(result.stderr.count("5-hour quota is running low: 15% left"), 2)   # before and after
+        quiet = self.agy("ask", "x", env={"FAKE_AGY_QUOTA": "15", "GEMINI_QUOTA_WARN": "10"})
+        self.assertNotIn("running low", quiet.stderr)
+
+    def test_confirm_always_waits_for_the_users_ok_on_both_routes(self):
+        always = {"GEMINI_CONFIRM": "always"}
+        agy = self.agy("ask", "x", env=always)
+        self.assertEqual(agy.returncode, 1)
+        self.assertIn("confirm is set to always", agy.stderr)
+        api = self.agy("ask", "x", "--via", "api", env=always)
+        self.assertEqual(api.returncode, 1)
+        self.assertEqual(self.agy_calls(), [])
+        self.assertEqual(FakeGemini.requests, [])
+        self.assertOk(self.agy("ask", "x", "--yes", env=always))
+        self.assertOk(self.agy("ask", "x", "--via", "api", "--yes", env=always))
+
+    def test_api_estimate_sends_nothing(self):
+        result = self.run_script("ask", "x", "-m", "neon", "--estimate")
+        self.assertOk(result)
+        self.assertIn("estimate: ≈ $0.02 on gemini-4-neon, billed to the API key; this month ≈ $0", result.stdout)
+        self.assertIn("within the limits: OK to send", result.stdout)
+        self.assertEqual(FakeGemini.requests, [])
+        (self.tmp / "big.txt").write_text("a" * 700_000)
+        over = self.run_script("ask", "x", "-f", "big.txt", "-m", "neon", "--estimate")
+        self.assertOk(over)
+        self.assertIn("needs the user's OK first: the estimated cost", over.stdout)
+        self.assertEqual(FakeGemini.requests, [])
+
+    def test_api_spend_is_tallied_once_and_the_budget_guards_it(self):
+        for _ in range(2):
+            self.assertOk(self.run_script("ask", "x", "-m", "neon"))   # $0.018 each
+        month = dt.date.today().strftime("%Y-%m")
+        self.assertAlmostEqual(self.state()["api_spend"]["months"][month], 0.036)
+        self.assertOk(self.run_script("fetch", "bg_1"))                # already counted: not added again
+        self.assertAlmostEqual(self.state()["api_spend"]["months"][month], 0.036)
+        sent = len(FakeGemini.requests)
+        over = self.run_script("ask", "x", "-m", "neon", env={"GEMINI_MONTHLY_BUDGET": "0.05"})
+        self.assertEqual(over.returncode, 1)
+        self.assertIn("past the $0.05 budget", over.stderr)
+        self.assertEqual(len(FakeGemini.requests), sent)
+        near = self.run_script("ask", "x", "-m", "neon", env={"GEMINI_MONTHLY_BUDGET": "0.06"})
+        self.assertOk(near)
+        self.assertIn("90% of the $0.06 budget", near.stderr)       # $0.054 spent after this request
+
+    def test_doctor_shows_limits_and_spend(self):
+        doctor = self.agy("doctor", env={"GEMINI_MONTHLY_BUDGET": "10"})
+        self.assertIn("API $0.50 a request, $10 a month", doctor.stdout)
+        self.assertIn("agy 5% of a quota window a request, warn under 20% left", doctor.stdout)
+        self.assertIn("confirm over-limit", doctor.stdout)
+        self.assertIn("this month ≈ $0 of the $10 budget", doctor.stdout)
+
+    def test_doctor_follows_the_configured_route(self):
+        broken = self.run_script("doctor", env={"GEMINI_VIA": "agy"})   # agy unavailable, API fine
+        self.assertEqual(broken.returncode, 1)
+        self.assertIn("NOT FOUND", broken.stdout)
+        not_runnable = self.tmp / "agy-not-runnable"
+        not_runnable.write_text("not a program")
+        result = self.run_script("doctor", env={"GEMINI_AGY": str(not_runnable)})
+        self.assertIn("could not run it", result.stdout)
+        self.assertIn("api ", result.stdout)                            # the report still finished
+
+    def test_agy_follow_up_keeps_earlier_files_readable(self):
+        source = self.tmp / "a.py"
+        source.write_text("a = 1\n")
+        first = self.agy("ask", "Review", "-f", "a.py")
+        self.assertOk(first)
+        cid = re.search(r"conversation_id=(\S+)", first.stderr).group(1)
+        self.assertOk(self.agy("ask", "And the edge cases?", "-c", cid))
+        call = self.agy_calls()[-1]
+        self.assertEqual(call["args"][call["args"].index("--conversation") + 1], cid)
+        self.assertIn(f"read_file({source.resolve()})", call["settings"]["permissions"]["allow"])
+
+    def test_api_conversation_ids_stay_on_the_api(self):
+        result = self.agy("ask", "more", "-c", "int_123")
+        self.assertOk(result)
+        self.assertEqual(self.agy_calls(), [])
+        self.assertEqual(FakeGemini.requests[-1]["previous_interaction_id"], "int_123")
+        fetch = self.agy("fetch", "6bc74ab1-a07c-44c6-9785-d383ffc17f50")
+        self.assertEqual(fetch.returncode, 1)
+        self.assertIn("agy conversation id", fetch.stderr)
+
+    def test_agy_long_question_goes_in_a_file(self):
+        self.assertOk(self.agy("ask", "Q" * 9000))
+        (call,) = self.agy_calls()
+        self.assertLess(len(self.prompt_of(call)), 500)
+        (rule,) = call["settings"]["permissions"]["allow"]
+        request = Path(rule[len("read_file("):-1])
+        self.assertEqual(request.name, "request.md")
+        self.assertIn("Q" * 9000, request.read_text(encoding="utf-8"))
+
+    def test_agy_api_only_options_are_ignored_with_a_note(self):
+        result = self.agy("ask", "x", "--max-output", "1000")
+        self.assertOk(result)
+        self.assertIn("--max-output applies to the API route only", result.stderr)
+
+    def test_agy_models_check_and_doctor(self):
+        models = self.agy("models")
+        self.assertOk(models)
+        self.assertIn("gemini-4-neon", models.stdout)
+        self.assertIn("high*", models.stdout)
+        self.assertNotIn("claude", models.stdout)
+        self.assertNotIn("orchestrator", models.stdout)
+        self.assertIn("Through the Gemini API", models.stdout)     # a key is set, so both routes are listed
+        check = self.agy("check", "neon-xhigh")
+        self.assertOk(check)
+        self.assertIn("gemini-4-neon-xhigh", check.stdout)
+        doctor = self.agy("doctor")
+        self.assertOk(doctor)
+        self.assertIn("1.5.30", doctor.stdout)
+        self.assertIn("auto → agy", doctor.stdout)
+        self.assertIn("quota left", doctor.stdout)
+
+    def test_doctor_without_a_key_is_fine_when_agy_works(self):
+        doctor = self.agy("doctor", env={"GEMINI_API_KEY": ""})
+        self.assertOk(doctor)
+        self.assertIn("needed only for images", doctor.stdout)
+
+    def test_images_still_use_the_api(self):
+        self.assertOk(self.agy("image", "a cat", "-o", "cat"))
+        self.assertEqual(self.agy_calls(everything=True), [])
+        self.assertEqual(len(FakeGemini.requests), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
